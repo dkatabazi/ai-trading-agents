@@ -16,7 +16,7 @@ CREATE TABLE market_instruments (
 
 CREATE TABLE data_sources (
     data_source_id BIGSERIAL PRIMARY KEY,
-    code TEXT NOT NOT NULL UNIQUE,
+    code TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL,
     base_url TEXT,
     license_status TEXT NOT NULL DEFAULT 'unverified'
@@ -29,8 +29,8 @@ CREATE TABLE data_sources (
 
 CREATE TABLE provider_instrument_aliases (
     alias_id BIGSERIAL PRIMARY KEY,
-    instrument_id BIGINT NOT NOT NULL REFERENCES market_instruments(instrument_id) ON DELETE CASCADE,
-    data_source_id BIGINT NOT NOT NULL REFERENCES data_sources(data_source_id) ON DELETE CASCADE,
+    instrument_id BIGINT NOT NULL REFERENCES market_instruments(instrument_id) ON DELETE CASCADE,
+    data_source_id BIGINT NOT NULL REFERENCES data_sources(data_source_id) ON DELETE CASCADE,
     provider_symbol TEXT NOT NULL,
     is_primary BOOLEAN NOT NULL DEFAULT FALSE,
     first_seen_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
@@ -40,15 +40,15 @@ CREATE TABLE provider_instrument_aliases (
 
 CREATE TABLE candle_timeframes (
     timeframe_id SMALLINT PRIMARY KEY,
-    code TEXT NOT NOT NULL UNIQUE,
-    seconds BIGINT NOT NOT NULL CHECK (seconds > 0)
+    code TEXT NOT NULL UNIQUE,
+    seconds BIGINT NOT NULL CHECK (seconds > 0)
 );
 
 CREATE TABLE historical_candles (
     candle_id BIGSERIAL PRIMARY KEY,
-    instrument_id BIGINT NOT NOT NULL REFERENCES market_instruments(instrument_id) ON DELETE CASCADE,
-    data_source_id BIGINT NOT NOT NULL REFERENCES data_sources(data_source_id),
-    timeframe_id SMALLINT NOT NOT NULL REFERENCES candle_timeframes(timeframe_id),
+    instrument_id BIGINT NOT NULL REFERENCES market_instruments(instrument_id) ON DELETE CASCADE,
+    data_source_id BIGINT NOT NULL REFERENCES data_sources(data_source_id),
+    timeframe_id SMALLINT NOT NULL REFERENCES candle_timeframes(timeframe_id),
     candle_time TIMESTAMPTZ NOT NULL,
     open NUMERIC(20, 10) NOT NULL,
     high NUMERIC(20, 10) NOT NULL,
