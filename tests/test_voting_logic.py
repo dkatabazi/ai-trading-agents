@@ -92,7 +92,7 @@ def test_ual2_make_rejects_unknown_actions():
     try:
         ual2_make("trend_ai", act="INVALID")
     except ValueError as error:
-        assert str(error) as error == "bad act: INVALID"
+        assert str(error)  == "bad act: INVALID"
     else:
         raise AssertionError("Unknown UAL action should raise ValueError")
 
