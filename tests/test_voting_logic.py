@@ -50,6 +50,27 @@ def test_risk_ai_rejects_zero_risk():
     assert RiskAI().vote(proposal)["vote"] == 0
 
 
+def test_missing_decision_fields_use_safe_defaults():
+    assert TrendAI().vote({}) == {"vote": 1, "note": "rsi=50"}
+    assert TrapAI().vote({}) == {"vote": 1, "note": "no_trap"}
+    assert RiskAI().vote({}) == {"vote": 0, "rr": 0.0, "max_size": 0.02}
+
+
+def test_exec_ai_uses_empty_decision_fallback():
+    votes = [
+        {"decision": {"vote": 1}},
+        {"decision": {"vote": 1}},
+        {},
+    ]
+
+    result = ExecAI().decide(votes, {})
+
+    assert result == {
+        "exec": True,
+        "final": {"size": 0.01, "approved_votes": 2},
+    }
+
+
 def test_exec_ai_uses_minimum_available_size():
     votes = [
         {"decision": {"vote": 1, "max_size": 0.01}},
@@ -71,6 +92,7 @@ def test_ual2_make_rejects_unknown_actions():
     try:
         ual2_make("trend_ai", act="INVALID")
     except ValueError as error:
-        assert str(error) == "bad act: INVALID"
+        assert str(error) as error == "bad act: INVALID"
     else:
         raise AssertionError("Unknown UAL action should raise ValueError")
+
