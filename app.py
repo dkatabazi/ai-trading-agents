@@ -31,21 +31,23 @@ def ual2_make(src, dst="*", act="INFORM", obj="general", conf=1.0,
 class TrendAI:
     name = "trend_ai"
     def vote(self, proposal: Dict[str, Any]) -> Dict[str, Any]:
-        rsi = proposal["decision"].get("rsi", 50)
-        side = proposal["decision"].get("side", "BUY")
+        decision = proposal.get("decision") or {}
+        rsi = decision.get("rsi", 50)
+        side = decision.get("side", "BUY")
         agree = 1 if (side == "BUY" and rsi >= 50) or (side == "SELL" and rsi <= 50) else 0
         return {"vote": agree, "note": f"rsi={rsi}"}
 
 class TrapAI:
     name = "trap_ai"
     def vote(self, proposal: Dict[str, Any]) -> Dict[str, Any]:
-        trap = bool(proposal["decision"].get("trap_wick", False))
+        decision = proposal.get("decision") or {}
+        trap = bool(decision.get("trap_wick", False))
         return {"vote": 0 if trap else 1, "note": "trap_wick" if trap else "no_trap"}
 
 class RiskAI:
     name = "risk_ai"
     def vote(self, proposal: Dict[str, Any]) -> Dict[str, Any]:
-        d = proposal["decision"]
+        d = proposal.get("decision") or {}
         entry = float(d.get("entry", 0)); sl = float(d.get("sl", 0)); tp = float(d.get("tp", 0))
         min_rr = float(proposal.get("constraints", {}).get("min_rr", 1.5))
         risk = abs(entry - sl); reward = abs(tp - entry)
@@ -61,7 +63,7 @@ class ExecAI:
         if yes >= 2:
             sizes = [v["decision"].get("max_size", 0.02) for v in votes if "max_size" in v["decision"]]
             size = min(sizes) if sizes else 0.01
-            final = dict(proposal["decision"])
+            final = dict(proposal.get("decision") or {})
             final["size"] = size
             final["approved_votes"] = yes
             return {"exec": True, "final": final}

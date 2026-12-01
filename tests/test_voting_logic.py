@@ -13,6 +13,17 @@ def test_trend_ai_agrees_with_sell_at_rsi_50_or_below():
     assert TrendAI().vote({"decision": {"side": "SELL", "rsi": 50}})["vote"] == 1
 
 
+def test_voting_agents_safely_use_defaults_for_missing_or_empty_decision():
+    for proposal in ({}, {"decision": {}}):
+        assert TrendAI().vote(proposal)["vote"] == 1
+        assert TrapAI().vote(proposal)["vote"] == 1
+        assert RiskAI().vote(proposal) == {
+            "vote": 0,
+            "rr": 0.0,
+            "max_size": 0.02,
+        }
+
+
 def test_trap_ai_rejects_trap_wicks():
     assert TrapAI().vote({"decision": {"trap_wick": True}})["vote"] == 0
 
