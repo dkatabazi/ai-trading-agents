@@ -108,7 +108,7 @@ def test_missing_decision_still_uses_vote_defaults():
 
     assert response.status_code == 200
     body = response.json()
-    assert body["result"]["act"] == "ERROR"
+    assert body["result"]["act"] == "EXEC"
 
 
 def test_invalid_request_body_returns_validation_error():
