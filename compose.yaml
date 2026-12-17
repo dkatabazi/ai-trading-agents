@@ -1,0 +1,50 @@
+services:
+  api:
+    build:
+      context: .
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      MARKET_INTELLIGENCE_ENVIRONMENT: production
+      MARKET_INTELLIGENCE_AUTH_ENABLED: "true"
+      MARKET_INTELLIGENCE_API_KEYS_FILE: /run/secrets/api_keys
+      MARKET_INTELLIGENCE_SQLITE_PATH: /data/simulation_history.sqlite3
+      MARKET_INTELLIGENCE_BACKUP_DIRECTORY: /backups
+      MARKET_INTELLIGENCE_BACKUP_REPLICA_DIRECTORY: /replica
+      MARKET_INTELLIGENCE_BACKUP_INTERVAL_SECONDS: "${MARKET_INTELLIGENCE_BACKUP_INTERVAL_SECONDS:-86400}"
+      MARKET_INTELLIGENCE_BACKUP_RETENTION_COUNT: "${MARKET_INTELLIGENCE_BACKUP_RETENTION_COUNT:-7}"
+      MARKET_INTELLIGENCE_CORS_ORIGINS: "${MARKET_INTELLIGENCE_CORS_ORIGINS:?Set an explicit JSON array, for example []}"
+      MARKET_INTELLIGENCE_RATE_LIMIT_PER_MINUTE: "${MARKET_INTELLIGENCE_RATE_LIMIT_PER_MINUTE:-120}"
+      MARKET_INTELLIGENCE_MAX_REQUEST_BYTES: "1048576"
+    secrets:
+      - api_keys
+    volumes:
+      - simulation_history:/data
+      - type: bind
+        source: "${MARKET_INTELLIGENCE_BACKUP_DIRECTORY:?Set a protected host backup directory}"
+        target: /backups
+      - type: bind
+        source: "${MARKET_INTELLIGENCE_BACKUP_REPLICA_HOST_DIRECTORY:?Set an externally mounted replica directory}"
+        target: /replica
+        bind:
+          create_host_path: false
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 100
+
+secrets:
+  api_keys:
+    file: "${MARKET_INTELLIGENCE_API_KEYS_FILE:?Set the host path to the API-keys JSON secret file}"
+
+volumes:
+  simulation_history:

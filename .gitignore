@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+.local/simulation_history.sqlite3
+.local/simulation_history.sqlite3-shm
+.local/simulation_history.sqlite3-wal
+__pycache__/
+.pytest_cache/
+
+# Frontend generated files
+frontend/node_modules/
+frontend/dist/

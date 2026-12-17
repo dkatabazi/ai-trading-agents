@@ -1,50 +1,135 @@
-# Market Data Provider Interface
+"""Read-only market-data types and provider contract."""
 
-This interface defines the provider boundary for future market-data collection. It is a provider abstraction only: no provider SDK or network integration is included.
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from enum import Enum
+from collections.abc import Collection
+from typing import Protocol, Sequence, runtime_checkable
 
-## Domain values
 
-- `InstrumentSymbol`: canonical instrument key, for example `XAU/USD`, `EUR/USD`, or `USD/JPY`.
-- `Timeframe`: one of the supported normalized candle intervals, beginning with `1m`, `5m`, `15m`, `1h`, `4h`, and `1d`.
-- `Candle`: timestamp, open, high, low, close, and optional volume.
-- `CandlePage`: an instrument/timeframe result plus provider metadata and a next-page cursor.
+class Timeframe(str, Enum):
+    """Supported normalized candle intervals."""
 
-## Interface
+    MINUTE_1 = "1m"
+    MINUTE_5 = "5m"
+    MINUTE_15 = "15m"
+    HOUR_1 = "1h"
+    HOUR_4 = "4h"
+    DAY_1 = "1d"
 
-Implementations should expose two read-only operations:
 
-```python
+class DataStatus(str, Enum):
+    """Freshness category reported by a market-data source."""
+
+    LIVE = "live"
+    DELAYED = "delayed"
+    HISTORICAL = "historical"
+
+
+def _to_finite_decimal(value: int | float | Decimal, field: str) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ValueError(f"{field} must be a finite number")
+
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise ValueError(f"{field} must be a finite number") from None
+
+    if not number.is_finite():
+        raise ValueError(f"{field} must be a finite number")
+
+    return number
+
+
+@dataclass(frozen=True)
+class MarketCandle:
+    """A normalized, immutable OHLCV market-data candle."""
+
+    symbol: str
+    timeframe: Timeframe
+    timestamp: datetime
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    volume: Decimal | None
+    source: str
+    data_status: DataStatus
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.symbol, str) or not self.symbol.strip():
+            raise ValueError("symbol must be a non-empty string")
+        if not isinstance(self.source, str) or not self.source.strip():
+            raise ValueError("source must be a non-empty string")
+
+        try:
+            object.__setattr__(self, "timeframe", Timeframe(self.timeframe))
+        except (TypeError, ValueError):
+            raise ValueError("timeframe must be a supported interval") from None
+
+        try:
+            object.__setattr__(self, "data_status", DataStatus(self.data_status))
+        except (TypeError, ValueError):
+            raise ValueError(
+                "data_status must be live, delayed, or historical"
+            ) from None
+
+        if not isinstance(self.timestamp, datetime):
+            raise ValueError("timestamp must be a datetime")
+        if (
+            self.timestamp.tzinfo is None
+            or self.timestamp.utcoffset() is None
+        ):
+            raise ValueError("timestamp must be timezone-aware")
+        object.__setattr__(
+            self,
+            "timestamp",
+            self.timestamp.astimezone(timezone.utc)
+        )
+
+        for field in ("open", "high", "low", "close"):
+            object.__setattr__(
+                self,
+                field,
+                _to_finite_decimal(getattr(self, field), field)
+            )
+
+        if self.volume is not None:
+            volume = _to_finite_decimal(self.volume, "volume")
+            if volume < 0:
+                raise ValueError("volume must not be negative")
+            object.__setattr__(self, "volume", volume)
+
+        if self.low > min(self.open, self.close):
+            raise ValueError("low must be no greater than open or close")
+        if self.high < max(self.open, self.close):
+            raise ValueError("high must be no less than open or close")
+        if self.low > self.high:
+            raise ValueError("low must not be greater than high")
+
+
+@runtime_checkable
 class MarketDataProvider(Protocol):
+    """Read-only interface implemented by historical market-data adapters.
+
+    Implementations should return normalized candles matching the requested
+    symbol and timeframe within the inclusive, timezone-aware UTC interval.
+    Providers that set ``provides_continuous_data`` to True also promise that
+    consecutive returned candles have no missing timeframe intervals.
+    """
+
     provider_code: str
+    supported_timeframes: Collection[Timeframe]
+    provides_continuous_data: bool
 
-    def resolve_instrument(self, symbol: InstrumentSymbol) -> InstrumentDescriptor:
-        """Resolve a canonical symbol to provider-specific identifiers."""
-
-    def get_candles(
+    def get_historical_candles(
         self,
-        instrument: InstrumentDescriptor,
+        symbol: str,
         timeframe: Timeframe,
         start: datetime,
         end: datetime,
         limit: int | None = None,
-    ) -> CandlePage:
-        """Return normalized candles within the requested UTC interval."""
-
-    def close(self) -> None:
-        """Release HTTP sessions or other provider resources."""
-```
-
-## Normalization rules
-
-- All timestamps are timezone-aware UTC datetimes.
-- The application canonicalizes XAU/USD and Forex symbols in the notation `<BASE>/<QUOTE>`.
-- Provider symbol aliases are stored separately and never become database primary keys.
-- OHLC values are decimal values, not floating-point values.
-- Volume is optional because some Forex providers do not expose reliable volume.
-- Duplicate provider candles are identified by instrument, timeframe, provider, and candle timestamp.
-- Provider responses must include observed-at time and source status metadata for freshness checks.
-- Pagination, retry, and rate-limit behavior remain provider-adapter responsibilities.
-
-## Initial scope
-
-The first scanner foundation should support XAU/USD and major Forex pairs. Provider selection must precede instrument resolution because provider symbol conventions differ.
+    ) -> Sequence[MarketCandle]:
+        """Return historical candles without changing external state."""
+        ...

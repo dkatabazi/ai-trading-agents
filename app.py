@@ -1,112 +1,67 @@
-from fastapi import FastAPI
-from pydantic import BaseModel
-from typing import Any, Dict, List
-import json, uuid
-from datetime import datetime, timezone, timedelta
+"""Compatibility entry point for running the FastAPI application."""
 
-# --- UAL v2 helpers (same as before) ---
-TZ = timezone(timedelta(hours=3))
-ACTS = {"PING","ACK","QUERY","INFORM","PROPOSE","VOTE","EXEC","ERROR"}
+from decimal import Decimal
+import os
+from pathlib import Path
 
-def ts_now():
-    return datetime.now(TZ).isoformat(timespec="seconds")
+from src.market_intelligence.api import app
+from src.market_intelligence.agent_adapter import FeatureAgentAdapter
+from src.market_intelligence.feature_calculator import FeatureCalculator
+from src.market_intelligence.feature_decision import FeatureDecisionCoordinator
+from src.market_intelligence.instruments import (
+    INSTRUMENTS,
+    InstrumentCatalogue,
+)
+from src.market_intelligence.market_data_service import MarketDataService
+from src.market_intelligence.orchestration import MarketIntelligenceOrchestrator
+from src.market_intelligence.persistence import SQLiteSimulationHistory
+from src.market_intelligence.synthetic_provider import SyntheticMarketDataProvider
+from src.market_intelligence.twelve_data_provider import TwelveDataProvider
 
-def make_id():
-    return uuid.uuid4().hex[:10]
 
-def ual2_make(src, dst="*", act="INFORM", obj="general", conf=1.0,
-             goal="", constraints=None, evidence=None, rule=None, decision=None, trace=None):
-    if act not in ACTS:
-        raise ValueError(f"bad act: {act}")
-    msg = {
-        "v": 2, "id": make_id(), "src": src, "dst": dst, "act": act, "obj": obj,
-        "conf": float(conf), "goal": goal,
-        "constraints": constraints or {}, "evidence": evidence or [],
-        "rule": rule or {}, "decision": decision or {}, "trace": trace or [],
-        "ts": ts_now()
-    }
-    return msg
+_SUPPORTED_SIMULATION_SYMBOLS = {"EUR/USD", "XAU/USD"}
+_catalogue = InstrumentCatalogue(
+    instrument
+    for instrument in INSTRUMENTS
+    if instrument.symbol in _SUPPORTED_SIMULATION_SYMBOLS
+)
+_provider_name = os.getenv("MARKET_DATA_PROVIDER", "synthetic").strip().lower()
 
-# --- Your agents (same demo logic; replace later with your real rules) ---
-class TrendAI:
-    name = "trend_ai"
-    def vote(self, proposal: Dict[str, Any]) -> Dict[str, Any]:
-        decision = proposal.get("decision") or {}
-        rsi = decision.get("rsi", 50)
-        side = decision.get("side", "BUY")
-        agree = 1 if (side == "BUY" and rsi >= 50) or (side == "SELL" and rsi <= 50) else 0
-        return {"vote": agree, "note": f"rsi={rsi}"}
-
-class TrapAI:
-    name = "trap_ai"
-    def vote(self, proposal: Dict[str, Any]) -> Dict[str, Any]:
-        decision = proposal.get("decision") or {}
-        trap = bool(decision.get("trap_wick", False))
-        return {"vote": 0 if trap else 1, "note": "trap_wick" if trap else "no_trap"}
-
-class RiskAI:
-    name = "risk_ai"
-    def vote(self, proposal: Dict[str, Any]) -> Dict[str, Any]:
-        d = proposal.get("decision") or {}
-        entry = float(d.get("entry", 0)); sl = float(d.get("sl", 0)); tp = float(d.get("tp", 0))
-        min_rr = float(proposal.get("constraints", {}).get("min_rr", 1.5))
-        risk = abs(entry - sl); reward = abs(tp - entry)
-        rr = (reward / risk) if risk > 0 else 0.0
-        agree = 1 if rr >= min_rr and risk > 0 else 0
-        max_size = 0.02 if risk <= 10 else 0.01
-        return {"vote": agree, "rr": round(rr, 2), "max_size": max_size}
-
-class ExecAI:
-    name = "exec_ai"
-    def decide(self, votes: List[Dict[str, Any]], proposal: Dict[str, Any]) -> Dict[str, Any]:
-        yes = sum(v["decision"].get("vote", 0) for v in votes)
-        if yes >= 2:
-            sizes = [v["decision"].get("max_size", 0.02) for v in votes if "max_size" in v["decision"]]
-            size = min(sizes) if sizes else 0.01
-            final = dict(proposal.get("decision") or {})
-            final["size"] = size
-            final["approved_votes"] = yes
-            return {"exec": True, "final": final}
-        return {"exec": False, "reason": f"{yes}/3 votes approved"}
-
-# --- FastAPI ---
-app = FastAPI(title="UAL Trading Team API")
-
-class Proposal(BaseModel):
-    proposal: Dict[str, Any]  # should be a UAL v2 PROPOSE message (as dict)
-
-@app.get("/health")
-def health():
-    return {"ok": True}
-
-@app.post("/run")
-def run_team(p: Proposal):
-    proposal = p.proposal
-
-    # vote messages
-    trend = TrendAI(); trap = TrapAI(); risk = RiskAI(); execa = ExecAI()
-    voters = [trend, trap, risk]
-
-    votes = []
-    for a in voters:
-        decision = a.vote(proposal)
-        vote_msg = ual2_make(
-            src=a.name, dst="exec_ai", act="VOTE", obj="trade_decision", conf=0.8,
-            goal="validate_proposal", decision=decision, trace=["evaluate", "vote"]
-        )
-        votes.append(vote_msg)
-
-    result = execa.decide(votes=votes, proposal=proposal)
-
-    if result["exec"]:
-        exec_msg = ual2_make(
-            src="exec_ai", dst="broker_or_bot", act="EXEC", obj="trade_execution", conf=0.9,
-            goal="execute_trade", decision=result["final"], trace=["count_votes>=2","set_size","EXEC"]
-        )
-        return {"votes": votes, "result": exec_msg}
-
-    reject_msg = ual2_make(
-        src="exec_ai", dst=proposal.get("src", "entry_ai"), act="ERROR", obj="trade_rejected", conf=0.85,
-        goal="avoid_bad_trade", decision=result, trace=["count_votes<2","reject"]
+if _provider_name == "synthetic":
+    _provider = SyntheticMarketDataProvider()
+elif _provider_name == "twelve_data":
+    _provider = TwelveDataProvider()
+else:
+    raise ValueError(
+        "MARKET_DATA_PROVIDER must be 'synthetic' or 'twelve_data'"
     )
-    return {"votes": votes, "result": reject_msg}
+
+app.state.market_data_provider = _provider
+_market_data_service = MarketDataService(
+    provider=_provider,
+    catalogue=_catalogue,
+)
+_feature_calculator = FeatureCalculator(catalogue=_catalogue)
+market_intelligence_orchestrator = MarketIntelligenceOrchestrator(
+    market_data_service=_market_data_service,
+    feature_calculator=_feature_calculator,
+    catalogue=_catalogue,
+)
+app.state.market_intelligence_orchestrator = market_intelligence_orchestrator
+app.state.feature_agent_adapter = FeatureAgentAdapter(
+    minimum_adverse_wick_ratio=Decimal("0.5")
+)
+app.state.feature_decision_coordinator = FeatureDecisionCoordinator()
+app.state.simulation_history_store = SQLiteSimulationHistory(
+    os.environ.get(
+        "MARKET_INTELLIGENCE_SQLITE_PATH",
+        str(Path(".local") / "simulation_history.sqlite3"),
+    ),
+    initialize=False,
+)
+app.state.history_store_managed = True
+
+__all__ = [
+    "app",
+    "market_intelligence_orchestrator",
+]

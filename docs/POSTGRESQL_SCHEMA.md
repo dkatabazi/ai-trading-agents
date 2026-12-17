@@ -1,6 +1,11 @@
 # PostgreSQL Schema Proposal
 
-The proposed schema is intentionally not implemented yet. It separates application instruments from provider aliases and retains source/audit information for every candle.
+This document is an unimplemented PostgreSQL proposal for a future market-data
+schema. It is not used by the application. Simulation outcome persistence is
+implemented separately with standard-library SQLite; see
+`docs/SIMULATION_HISTORY.md`. The proposal below separates application
+instruments from provider aliases and retains source/audit information for
+every candle.
 
 ```sql
 CREATE TABLE market_instruments (
