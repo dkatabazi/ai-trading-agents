@@ -1,112 +1,258 @@
-from fastapi import FastAPI
-from pydantic import BaseModel
-from typing import Any, Dict, List
-import json, uuid
-from datetime import datetime, timezone, timedelta
+from __future__ import annotations
 
-# --- UAL v2 helpers (same as before) ---
+import math
+import uuid
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict
+
+
 TZ = timezone(timedelta(hours=3))
-ACTS = {"PING","ACK","QUERY","INFORM","PROPOSE","VOTE","EXEC","ERROR"}
+ACTS = {"PING", "ACK", "QUERY", "INFORM", "PROPOSE", "VOTE", "EXEC", "ERROR"}
+SERVER_MIN_RR = Decimal("1.5")
+MAX_DECIMAL_VALUE = Decimal("1e18")
 
-def ts_now():
+
+def ts_now() -> str:
     return datetime.now(TZ).isoformat(timespec="seconds")
 
-def make_id():
+
+def make_id() -> str:
     return uuid.uuid4().hex[:10]
 
-def ual2_make(src, dst="*", act="INFORM", obj="general", conf=1.0,
-             goal="", constraints=None, evidence=None, rule=None, decision=None, trace=None):
+
+def ual2_make(
+    src: str,
+    dst: str = "*",
+    act: str = "INFORM",
+    obj: str = "general",
+    conf: float = 1.0,
+    goal: str = "",
+    constraints: dict[str, Any] | None = None,
+    evidence: list[Any] | None = None,
+    rule: dict[str, Any] | None = None,
+    decision: dict[str, Any] | None = None,
+    trace: list[Any] | None = None,
+) -> dict[str, Any]:
     if act not in ACTS:
         raise ValueError(f"bad act: {act}")
-    msg = {
-        "v": 2, "id": make_id(), "src": src, "dst": dst, "act": act, "obj": obj,
-        "conf": float(conf), "goal": goal,
-        "constraints": constraints or {}, "evidence": evidence or [],
-        "rule": rule or {}, "decision": decision or {}, "trace": trace or [],
-        "ts": ts_now()
+    if not math.isfinite(float(conf)) or not 0 <= float(conf) <= 1:
+        raise ValueError("conf must be finite and between 0 and 1")
+    return {
+        "v": 2,
+        "id": make_id(),
+        "src": src,
+        "dst": dst,
+        "act": act,
+        "obj": obj,
+        "conf": float(conf),
+        "goal": goal,
+        "constraints": constraints or {},
+        "evidence": evidence or [],
+        "rule": rule or {},
+        "decision": decision or {},
+        "trace": trace or [],
+        "ts": ts_now(),
     }
-    return msg
 
-# --- Your agents (same demo logic; replace later with your real rules) ---
+
+class ProposalEnvelope(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    proposal: dict[str, Any]
+
+
+def _decimal(value: Any, field: str) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+        raise HTTPException(status_code=422, detail=f"{field} must be a finite number")
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise HTTPException(status_code=422, detail=f"{field} must be a finite number") from None
+    if not result.is_finite() or abs(result) > MAX_DECIMAL_VALUE:
+        raise HTTPException(status_code=422, detail=f"{field} must be a finite, reasonable number")
+    return result
+
+
+def validate_proposal(proposal: Any) -> dict[str, Any]:
+    if not isinstance(proposal, dict):
+        raise HTTPException(status_code=422, detail="proposal must be an object")
+    if proposal.get("v") != 2 or proposal.get("act") != "PROPOSE":
+        raise HTTPException(status_code=422, detail="proposal must be a UAL v2 PROPOSE message")
+    src = proposal.get("src")
+    if not isinstance(src, str) or not src.strip() or len(src) > 80:
+        raise HTTPException(status_code=422, detail="proposal.src must be a non-empty string of at most 80 characters")
+    decision = proposal.get("decision")
+    if not isinstance(decision, dict):
+        raise HTTPException(status_code=422, detail="proposal.decision must be an object")
+
+    side = decision.get("side")
+    if side not in {"BUY", "SELL"}:
+        raise HTTPException(status_code=422, detail="decision.side must be BUY or SELL")
+
+    rsi = _decimal(decision.get("rsi"), "decision.rsi")
+    if not Decimal("0") <= rsi <= Decimal("100"):
+        raise HTTPException(status_code=422, detail="decision.rsi must be between 0 and 100")
+
+    trap_wick = decision.get("trap_wick")
+    if not isinstance(trap_wick, bool):
+        raise HTTPException(status_code=422, detail="decision.trap_wick must be a boolean")
+
+    entry = _decimal(decision.get("entry"), "decision.entry")
+    sl = _decimal(decision.get("sl"), "decision.sl")
+    tp = _decimal(decision.get("tp"), "decision.tp")
+    if min(entry, sl, tp) <= 0:
+        raise HTTPException(status_code=422, detail="entry, sl and tp must be positive")
+    if side == "BUY" and not (sl < entry < tp):
+        raise HTTPException(status_code=422, detail="BUY requires stop loss < entry < take profit")
+    if side == "SELL" and not (tp < entry < sl):
+        raise HTTPException(status_code=422, detail="SELL requires take profit < entry < stop loss")
+
+    # Caller-supplied constraints are intentionally not trusted for risk policy.
+    return {
+        "src": src,
+        "side": side,
+        "rsi": float(rsi),
+        "trap_wick": trap_wick,
+        "entry": entry,
+        "sl": sl,
+        "tp": tp,
+    }
+
+
 class TrendAI:
     name = "trend_ai"
-    def vote(self, proposal: Dict[str, Any]) -> Dict[str, Any]:
-        d = proposal.get("decision") or {}
-        rsi = d.get("rsi", 50)
-        side = d.get("side", "BUY")
-        agree = 1 if (side == "BUY" and rsi >= 50) or (side == "SELL" and rsi <= 50) else 0
-        return {"vote": agree, "note": f"rsi={rsi}"}
+
+    def vote(self, proposal: dict[str, Any]) -> dict[str, Any]:
+        d = proposal["decision"]
+        rsi = float(d["rsi"])
+        side = d["side"]
+        agree = (side == "BUY" and rsi >= 50) or (side == "SELL" and rsi <= 50)
+        return {"vote": int(agree), "note": f"rsi={rsi:g}; side={side}"}
+
 
 class TrapAI:
     name = "trap_ai"
-    def vote(self, proposal: Dict[str, Any]) -> Dict[str, Any]:
-        d = proposal.get("decision") or {}
-        trap = bool(d.get("trap_wick", False))
-        return {"vote": 0 if trap else 1, "note": "trap_wick" if trap else "no_trap"}
+
+    def vote(self, proposal: dict[str, Any]) -> dict[str, Any]:
+        trap = proposal["decision"]["trap_wick"]
+        return {"vote": int(not trap), "note": "trap_detected" if trap else "no_trap_flagged"}
+
 
 class RiskAI:
     name = "risk_ai"
-    def vote(self, proposal: Dict[str, Any]) -> Dict[str, Any]:
-        d = proposal.get("decision") or {}
-        entry = float(d.get("entry", 0)); sl = float(d.get("sl", 0)); tp = float(d.get("tp", 0))
-        min_rr = float(proposal.get("constraints", {}).get("min_rr", 1.5))
-        risk = abs(entry - sl); reward = abs(tp - entry)
-        rr = (reward / risk) if risk > 0 else 0.0
-        agree = 1 if rr >= min_rr and risk > 0 else 0
-        max_size = 0.02 if risk <= 10 else 0.01
-        return {"vote": agree, "rr": round(rr, 2), "max_size": max_size}
+
+    def vote(self, proposal: dict[str, Any]) -> dict[str, Any]:
+        d = proposal["decision"]
+        entry, sl, tp = d["entry"], d["sl"], d["tp"]
+        risk = abs(entry - sl)
+        reward = abs(tp - entry)
+        rr = reward / risk if risk > 0 else Decimal("0")
+        approved = risk > 0 and rr >= SERVER_MIN_RR
+        return {
+            "vote": int(approved),
+            "rr": round(float(rr), 4),
+            "minimum_rr": float(SERVER_MIN_RR),
+            "note": "risk_approved" if approved else "reward_to_risk_below_server_minimum",
+        }
+
 
 class ExecAI:
-    name = "exec_ai"
-    def decide(self, votes: List[Dict[str, Any]], proposal: Dict[str, Any]) -> Dict[str, Any]:
-        yes = sum((v.get("decision") or {}).get("vote", 0) for v in votes)
-        if yes >= 2:
-            sizes = [(v.get("decision") or {}).get("max_size", 0.02) for v in votes if "max_size" in (v.get("decision") or {})]
-            size = min(sizes) if sizes else 0.01
-            final = dict(proposal.get("decision") or {})
-            final["size"] = size
-            final["approved_votes"] = yes
-            return {"exec": True, "final": final}
-        return {"exec": False, "reason": f"{yes}/3 votes approved"}
+    """Simulation decision aggregator. It never submits or transmits orders."""
 
-# --- FastAPI ---
-app = FastAPI(title="UAL Trading Team API")
+    name = "decision_ai"
 
-class Proposal(BaseModel):
-    proposal: Dict[str, Any]  # should be a UAL v2 PROPOSE message (as dict)
+    def decide(self, votes: list[dict[str, Any]], proposal: dict[str, Any]) -> dict[str, Any]:
+        decisions = [(v.get("decision") or {}) for v in votes]
+        by_agent = {v.get("src"): (v.get("decision") or {}) for v in votes}
+        required = ("trend_ai", "trap_ai", "risk_ai")
+        missing = [name for name in required if name not in by_agent]
+        failed = [name for name in required if name in by_agent and by_agent[name].get("vote") != 1]
+        if missing or failed or len(votes) != 3:
+            reasons = []
+            if missing:
+                reasons.append("missing votes: " + ", ".join(missing))
+            if failed:
+                reasons.append("vetoed by: " + ", ".join(failed))
+            if len(votes) != 3:
+                reasons.append("exactly three agent votes are required")
+            return {"approved": False, "reason": "; ".join(reasons) or "required approval not achieved"}
+        return {
+            "approved": True,
+            "status": "SIMULATION_APPROVED",
+            "side": proposal["decision"]["side"],
+            "approved_votes": 3,
+            "execution": "NOT_EXECUTED",
+        }
+
+
+app = FastAPI(
+    title="Educational Market Intelligence API",
+    version="0.2.0",
+    description="Simulation-only multi-agent proposal analysis. No broker connectivity or order execution.",
+)
+
 
 @app.get("/health")
-def health():
-    return {"ok": True}
+def health() -> dict[str, Any]:
+    return {"ok": True, "mode": "simulation_only", "order_execution": False}
+
 
 @app.post("/run")
-def run_team(p: Proposal):
-    proposal = p.proposal
+def run_team(payload: ProposalEnvelope) -> dict[str, Any]:
+    proposal = validate_proposal(payload.proposal)
+    normalized = {
+        "src": proposal["src"],
+        "decision": {
+            "side": proposal["side"],
+            "rsi": proposal["rsi"],
+            "trap_wick": proposal["trap_wick"],
+            "entry": proposal["entry"],
+            "sl": proposal["sl"],
+            "tp": proposal["tp"],
+        },
+    }
 
-    # vote messages
-    trend = TrendAI(); trap = TrapAI(); risk = RiskAI(); execa = ExecAI()
-    voters = [trend, trap, risk]
-
+    voters = (TrendAI(), TrapAI(), RiskAI())
     votes = []
-    for a in voters:
-        decision = a.vote(proposal)
-        vote_msg = ual2_make(
-            src=a.name, dst="exec_ai", act="VOTE", obj="trade_decision", conf=0.8,
-            goal="validate_proposal", decision=decision, trace=["evaluate", "vote"]
+    for agent in voters:
+        decision = agent.vote(normalized)
+        votes.append(
+            ual2_make(
+                src=agent.name,
+                dst="decision_ai",
+                act="VOTE",
+                obj="proposal_validation",
+                conf=1.0,
+                goal="evaluate_simulation_proposal",
+                decision=decision,
+                trace=["validate_input", "evaluate", "vote"],
+            )
         )
-        votes.append(vote_msg)
 
-    result = execa.decide(votes=votes, proposal=proposal)
-
-    if result["exec"]:
-        exec_msg = ual2_make(
-            src="exec_ai", dst="broker_or_bot", act="EXEC", obj="trade_execution", conf=0.9,
-            goal="execute_trade", decision=result["final"], trace=["count_votes>=2","set_size","EXEC"]
+    outcome = ExecAI().decide(votes=votes, proposal=normalized)
+    if outcome["approved"]:
+        result = ual2_make(
+            src="decision_ai",
+            dst=proposal["src"],
+            act="INFORM",
+            obj="simulation_assessment",
+            conf=1.0,
+            goal="report_simulation_assessment",
+            decision=outcome,
+            trace=["all_required_agents_approved", "simulation_only_result"],
         )
-        return {"votes": votes, "result": exec_msg}
-
-    reject_msg = ual2_make(
-        src="exec_ai", dst=proposal.get("src", "entry_ai"), act="ERROR", obj="trade_rejected", conf=0.85,
-        goal="avoid_bad_trade", decision=result, trace=["count_votes<2","reject"]
-    )
-    return {"votes": votes, "result": reject_msg}
+    else:
+        result = ual2_make(
+            src="decision_ai",
+            dst=proposal["src"],
+            act="ERROR",
+            obj="proposal_rejected",
+            conf=1.0,
+            goal="explain_rejection",
+            decision=outcome,
+            trace=["required_agent_veto_or_missing_vote", "reject"],
+        )
+    return {"votes": votes, "result": result}
