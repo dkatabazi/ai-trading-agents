@@ -1,26 +1,26 @@
-# Existing API Behaviour
+# API Behaviour
 
-The repository is preserved as a small FastAPI application. These routes describe the current implementation in `app.py`; they are not a real trading interface and do not create broker orders.
+This API is a proposal-analysis prototype. It is simulation-only: it has no broker
+credentials, broker client, order-routing code, or live execution path.
 
-## `GET /health`
+## GET /health
 
-Returns:
+Returns a health response with explicit safety metadata:
 
 ```json
-{"ok": true}
+{"ok": true, "mode": "simulation_only", "order_execution": false}
 ```
 
-No authentication or request body is required.
+## POST /run
 
-## `POST /run`
-
-Accepts a JSON object containing a proposal dictionary:
+Request body:
 
 ```json
 {
   "proposal": {
+    "v": 2,
     "src": "entry_ai",
-    "constraints": {"min_rr": 1.5},
+    "act": "PROPOSE",
     "decision": {
       "side": "BUY",
       "rsi": 60,
@@ -33,24 +33,26 @@ Accepts a JSON object containing a proposal dictionary:
 }
 ```
 
-The current code requires only that `proposal` is an object. Missing decision fields use demo defaults:
+All decision fields are mandatory. The server rejects missing, malformed, non-finite,
+non-positive, or directionally inconsistent values with HTTP 422. BUY requires
+`sl < entry < tp`; SELL requires `tp < entry < sl`. RSI must be in [0, 100].
+The envelope rejects unknown fields.
 
-- RSI defaults to `50`
-- side defaults to `BUY`
-- trap wick defaults to `false`
-- entry, stop loss, and take profit default to `0`
-- minimum reward/risk defaults to `1.5`
+## Agent policy
 
-The response contains three UAL v2 `VOTE` messages and an outcome message:
+- TrendAI evaluates RSI against the requested side.
+- TrapAI is a mandatory veto when a trap flag is present.
+- RiskAI enforces a server-owned minimum reward/risk of 1.5. Client-supplied
+  `constraints.min_rr` is ignored.
+- DecisionAI requires exactly one positive vote from each of TrendAI, TrapAI and
+  RiskAI. Missing, duplicate, malformed or negative votes cannot be outvoted.
 
-- Approved proposals return an action `EXEC` message to `broker_or_bot`.
-- Rejected proposals return an action `ERROR` message.
+## Result semantics
 
-Two or more positive votes are required. The response's existing `EXEC` label is a protocol result only; this application does not place or transmit an order and has no broker integration.
+The response includes three UAL v2 `VOTE` messages. An approved proposal returns
+an `INFORM` message with object `simulation_assessment` and
+`execution: NOT_EXECUTED`. A rejected proposal returns `ERROR`.
 
-## Voting rules
-
-- `TrendAI`: BUY agrees when RSI is at least 50; SELL agrees when RSI is at most 50.
-- `TrapAI`: disagrees when `trap_wick` is true; otherwise agrees.
-- `RiskAI`: agrees when reward/risk is at least `min_rr` and stop distance is positive. It adds a demo `max_size` of `0.02` when stop distance is 10 or less, otherwise `0.01`.
-- `ExecAI`: approves with at least two positive votes and uses the smallest size suggested in the votes.
+There is deliberately no `EXEC` action, broker destination, order size, or order
+submission in this application. Approval means only that the proposal passed these
+educational checks; it is not investment advice or a recommendation to trade.
