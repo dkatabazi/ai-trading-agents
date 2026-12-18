@@ -40,6 +40,7 @@ def isolated_history_store(tmp_path):
     store = SQLiteSimulationHistory(tmp_path / "api-history.sqlite3")
     app.state.simulation_history_store = store
     yield store
+    app.state.rate_limit_buckets.clear()
     app.state.simulation_history_store = previous_store
 
 
@@ -63,9 +64,14 @@ def valid_proposal():
 def test_health_endpoint():
     with TestClient(app) as lifecycle_client:
         response = lifecycle_client.get("/health")
+        paper_engine = lifecycle_client.app.state.paper_trading_engine
+        paper_account = lifecycle_client.app.state.paper_account_store.get_account()
 
     assert response.status_code == 200
     assert response.json() == {"ok": True}
+    assert paper_engine.store.get_account().account_id == paper_account.account_id
+    assert paper_account.cash_balance == Decimal("10000.00")
+    assert lifecycle_client.app.state.recoverable_paper_cycles == ()
 
 
 def test_app_entrypoint_reexports_modular_application():
@@ -126,8 +132,10 @@ def test_entrypoint_serves_synthetic_market_features(symbol, timeframe):
 
     evidence = message["evidence"][0]
     assert evidence["source"] == "synthetic"
-    assert evidence["candle_count"] == 20
-    assert evidence["data_statuses"] == ["historical"] * 20
+    assert 15 <= evidence["candle_count"] <= 20
+    assert evidence["data_statuses"] == [
+        "historical"
+    ] * evidence["candle_count"]
     assert all(
         status not in {"live", "delayed"}
         for status in evidence["data_statuses"]
@@ -147,20 +155,34 @@ def test_entrypoint_serves_synthetic_simulation_analysis(
     entrypoint_client = TestClient(compatibility_app)
     compatibility_app.state.simulation_history_store = isolated_history_store
     now = datetime.now(UTC)
+    start = now - timedelta(hours=2)
+    completed_candles = tuple(
+        candle
+        for candle in compatibility_app.state.market_data_provider.get_historical_candles(
+            symbol=symbol,
+            timeframe=Timeframe.MINUTE_1,
+            start=start,
+            end=now,
+            limit=20,
+        )
+        if candle.timestamp + timedelta(minutes=1) <= now
+    )
+    latest_close = completed_candles[-1].close
+    tick = Decimal("0.01") if symbol == "XAU/USD" else Decimal("0.0001")
     response = entrypoint_client.post(
         "/market/simulations/analyze",
         json={
             "symbol": symbol,
             "timeframe": Timeframe.MINUTE_1.value,
-            "start": (now - timedelta(hours=2)).isoformat(),
+            "start": start.isoformat(),
             "end": now.isoformat(),
             "limit": 20,
             "proposal": {
                 "decision": {
                     "side": "BUY",
-                    "entry": "100",
-                    "sl": "99",
-                    "tp": "102",
+                    "entry": str(latest_close),
+                    "sl": str(latest_close - tick),
+                    "tp": str(latest_close + tick * Decimal("1.5")),
                 },
                 "constraints": {"min_rr": "1.5"},
             },
@@ -174,7 +196,7 @@ def test_entrypoint_serves_synthetic_simulation_analysis(
     assert result["timeframe"] == Timeframe.MINUTE_1.value
     assert result["data"]["source"] == "synthetic"
     assert result["data"]["retrieval_status"] == "success"
-    assert result["data"]["candle_statuses"] == ["historical"] * 20
+    assert result["data"]["candle_statuses"] == ["historical"] * len(completed_candles)
     assert result["feature_readiness"] == "ready"
     assert [agent["agent"] for agent in result["agent_assessments"]] == [
         "trend_ai",
@@ -543,9 +565,9 @@ def simulation_analysis_request(
         "proposal": proposal or {
             "decision": {
                 "side": "BUY",
-                "entry": "100",
-                "sl": "99",
-                "tp": "102",
+                "entry": "15",
+                "sl": "14",
+                "tp": "16.5",
             },
             "constraints": {"min_rr": "1.5"},
         },
@@ -572,7 +594,7 @@ def configured_synthetic_orchestrator(candles, **kwargs):
 
 def test_simulation_analysis_returns_feature_backed_agent_assessments(monkeypatch):
     candles = tuple(
-        market_candle(MARKET_NOW - timedelta(minutes=5 * (14 - index)), index)
+        market_candle(MARKET_NOW - timedelta(minutes=5 * (15 - index)), index)
         for index in range(15)
     )
     orchestrator, provider = configured_synthetic_orchestrator(candles)
@@ -613,12 +635,133 @@ def test_simulation_analysis_returns_feature_backed_agent_assessments(monkeypatc
     provider.get_historical_candles.assert_called_once()
 
 
+def fixed_market_price_candles(source="synthetic"):
+    return tuple(
+        replace(
+            market_candle(
+                MARKET_NOW - timedelta(minutes=5 * (15 - index)), index
+            ),
+            open=Decimal("100"),
+            high=Decimal("101"),
+            low=Decimal("99"),
+            close=Decimal("100"),
+            source=source,
+        )
+        for index in range(15)
+    )
+
+
+def post_risk_analysis(monkeypatch, *, entry, stop, target, source="synthetic"):
+    candles = fixed_market_price_candles(source)
+    orchestrator, provider = configured_synthetic_orchestrator(candles)
+    provider.provider_code = source
+    monkeypatch.setattr(
+        app.state,
+        "market_intelligence_orchestrator",
+        orchestrator,
+        raising=False,
+    )
+    payload = simulation_analysis_request(
+        proposal={
+            "decision": {
+                "side": "BUY",
+                "entry": str(entry),
+                "sl": str(stop),
+                "tp": str(target),
+            },
+            "constraints": {"min_rr": "0.01"},
+        }
+    )
+    return client.post("/market/simulations/analyze", json=payload)
+
+
+def test_analysis_price_risk_boundaries_are_inclusive(monkeypatch):
+    # Last close=100, last candle range=2, ATR(14)=2; both caps are reached.
+    response = post_risk_analysis(
+        monkeypatch,
+        entry=102,
+        stop=98,
+        target=108,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["decision"]["approved"] is True
+
+
+@pytest.mark.parametrize(
+    ("entry", "stop", "target", "expected_detail"),
+    [
+        (Decimal("102.0001"), Decimal("98.0001"), Decimal("108.0001"),
+         "entry_outside_latest_candle_tolerance"),
+        (Decimal("100"), Decimal("95.9999"), Decimal("106"),
+         "stop_distance_exceeds_two_atr"),
+    ],
+)
+def test_analysis_rejects_prices_just_outside_server_limits(
+    monkeypatch, entry, stop, target, expected_detail
+):
+    response = post_risk_analysis(
+        monkeypatch, entry=entry, stop=stop, target=target
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == expected_detail
+
+
+def test_analysis_rejects_rr_below_server_minimum_even_if_caller_lowers_it(
+    monkeypatch,
+):
+    response = post_risk_analysis(
+        monkeypatch,
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        target=Decimal("100.5"),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["decision"]["approved"] is False
+    assert response.json()["agent_assessments"][2]["vote"] == 0
+
+
+def test_health_simulation_timestamp_tracks_persisted_rejected_result(monkeypatch):
+    response = post_risk_analysis(
+        monkeypatch,
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        target=Decimal("100.5"),
+    )
+    assert response.status_code == 200
+    assert response.json()["decision"]["approved"] is False
+
+    health = client.get("/health/operations")
+
+    assert health.status_code == 200
+    assert health.json()["last_successful_simulation_at"] == app.state.last_successful_simulation_at
+    assert health.json()["last_successful_simulation_at"] is not None
+
+
+def test_analysis_accepts_twelve_data_source_without_changing_to_synthetic(
+    monkeypatch,
+):
+    response = post_risk_analysis(
+        monkeypatch,
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        target=Decimal("101.5"),
+        source="twelve_data",
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["source"] == "twelve_data"
+    assert response.json()["feature_readiness"] == "ready"
+
+
 def test_simulation_analysis_persists_result_without_proposal_prices(
     monkeypatch,
     isolated_history_store,
 ):
     candles = tuple(
-        market_candle(MARKET_NOW - timedelta(minutes=5 * (14 - index)), index)
+        market_candle(MARKET_NOW - timedelta(minutes=5 * (15 - index)), index)
         for index in range(15)
     )
     orchestrator, _ = configured_synthetic_orchestrator(candles)
@@ -664,7 +807,7 @@ def test_simulation_history_list_supports_pagination_and_detail_ids(
     isolated_history_store,
 ):
     candles = tuple(
-        market_candle(MARKET_NOW - timedelta(minutes=5 * (14 - index)), index)
+        market_candle(MARKET_NOW - timedelta(minutes=5 * (15 - index)), index)
         for index in range(15)
     )
     orchestrator, _ = configured_synthetic_orchestrator(candles)
@@ -732,7 +875,7 @@ def test_simulation_history_database_errors_are_sanitized(
             raise SimulationHistoryError("internal /private/database/path")
 
     candles = tuple(
-        market_candle(MARKET_NOW - timedelta(minutes=5 * (14 - index)), index)
+        market_candle(MARKET_NOW - timedelta(minutes=5 * (15 - index)), index)
         for index in range(15)
     )
     orchestrator, _ = configured_synthetic_orchestrator(candles)
@@ -802,7 +945,7 @@ def test_simulation_history_read_errors_are_sanitized(
         ),
         (
             [market_candle(
-                MARKET_NOW - timedelta(minutes=6),
+                MARKET_NOW - timedelta(minutes=16),
                 data_status=DataStatus.LIVE,
             )],
             "stale",
@@ -839,6 +982,34 @@ def test_simulation_analysis_rejects_empty_or_stale_data_without_votes(
         and agent["vote"] is None
         for agent in result["agent_assessments"]
     )
+
+
+def test_simulation_readiness_rejects_arbitrary_old_historical_window(monkeypatch):
+    old_end = MARKET_NOW - timedelta(days=3)
+    candles = tuple(
+        market_candle(
+            old_end - timedelta(minutes=5 * (15 - index)), index
+        )
+        for index in range(15)
+    )
+    orchestrator, _ = configured_synthetic_orchestrator(candles)
+    monkeypatch.setattr(
+        app.state,
+        "market_intelligence_orchestrator",
+        orchestrator,
+        raising=False,
+    )
+    request = simulation_analysis_request()
+    request["start"] = (old_end - timedelta(hours=2)).isoformat()
+    request["end"] = old_end.isoformat()
+
+    response = client.post("/market/simulations/analyze", json=request)
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["feature_readiness"] == "stale"
+    assert result["decision"]["approved"] is False
+    assert all(agent["status"] == "not_evaluated" for agent in result["agent_assessments"])
 
 
 @pytest.mark.parametrize(
@@ -963,7 +1134,7 @@ def test_simulation_analysis_rejects_malformed_provider_data(monkeypatch):
 
 def test_simulation_analysis_rejects_when_risk_agent_votes_no(monkeypatch):
     candles = tuple(
-        market_candle(MARKET_NOW - timedelta(minutes=5 * (14 - index)), index)
+        market_candle(MARKET_NOW - timedelta(minutes=5 * (15 - index)), index)
         for index in range(15)
     )
     orchestrator, _ = configured_synthetic_orchestrator(candles)
@@ -977,9 +1148,9 @@ def test_simulation_analysis_rejects_when_risk_agent_votes_no(monkeypatch):
         proposal={
             "decision": {
                 "side": "BUY",
-                "entry": "100",
-                "sl": "99",
-                "tp": "101",
+                "entry": "15",
+                "sl": "14",
+                "tp": "15.4",
             },
             "constraints": {"min_rr": "1.5"},
         }
@@ -1015,7 +1186,7 @@ def test_simulation_analysis_requires_configured_adapter(monkeypatch):
 
 def test_market_features_returns_ual_v2_inform_with_decimal_strings(monkeypatch):
     candles = tuple(
-        market_candle(MARKET_NOW - timedelta(minutes=5 * (14 - index)), index)
+        market_candle(MARKET_NOW - timedelta(minutes=5 * (15 - index)), index)
         for index in range(15)
     )
     orchestrator, provider = configured_orchestrator(candles)
@@ -1057,7 +1228,7 @@ def test_market_features_returns_ual_v2_inform_with_decimal_strings(monkeypatch)
     ("candles", "expected_status"),
     [
         (
-            [market_candle(MARKET_NOW - timedelta(minutes=6), data_status=DataStatus.LIVE)],
+            [market_candle(MARKET_NOW - timedelta(minutes=16), data_status=DataStatus.LIVE)],
             "STALE",
         ),
         ([], "EMPTY"),
@@ -1134,7 +1305,7 @@ def test_market_features_never_serializes_invalid_measurements_as_ready(
     response_field,
 ):
     candles = tuple(
-        market_candle(MARKET_NOW - timedelta(minutes=5 * (14 - index)), index)
+        market_candle(MARKET_NOW - timedelta(minutes=5 * (15 - index)), index)
         for index in range(15)
     )
     orchestrator, _ = configured_orchestrator(candles)
@@ -1313,7 +1484,7 @@ def test_market_features_uses_configured_synthetic_provider(
             timeframe=timeframe.value,
             start=(now - timedelta(hours=2)).isoformat(),
             end=now.isoformat(),
-            limit=15,
+            limit=16,
         ),
     )
 
@@ -1323,9 +1494,10 @@ def test_market_features_uses_configured_synthetic_provider(
     assert message["decision"]["symbol"] == symbol
     assert message["decision"]["status"] == "READY"
     assert message["evidence"][0]["source"] == "synthetic"
+    assert 15 <= message["evidence"][0]["candle_count"] <= 16
     assert message["evidence"][0]["data_statuses"] == [
         "historical"
-    ] * 15
+    ] * message["evidence"][0]["candle_count"]
     assert message["evidence"][0]["retrieval_status"] == "success"
 
 
@@ -1422,7 +1594,7 @@ def test_market_candles_returns_decimal_ohlcv_strings(monkeypatch, symbol):
     candles = tuple(
         replace(
             market_candle(
-                MARKET_NOW - timedelta(minutes=5 * (2 - index)),
+                MARKET_NOW - timedelta(minutes=5 * (3 - index)),
                 index,
             ),
             symbol=symbol,
@@ -1559,6 +1731,98 @@ def test_market_candles_maps_provider_errors(
     provider.get_historical_candles.assert_called_once()
 
 
+def test_market_analysis_saves_candle_snapshot_and_retrieves_it(
+    monkeypatch, isolated_history_store
+):
+    candles = [
+        market_candle(MARKET_NOW - timedelta(minutes=5 * (6 - index)), index)
+        for index in range(6)
+    ]
+    orchestrator, _ = configured_orchestrator(candles)
+    monkeypatch.setattr(
+        app.state,
+        "market_intelligence_orchestrator",
+        orchestrator,
+        raising=False,
+    )
+    payload = {
+        "symbol": MARKET_INSTRUMENT.symbol,
+        "timeframe": MARKET_TIMEFRAME.value,
+        "start": (MARKET_NOW - timedelta(hours=1)).isoformat(),
+        "end": MARKET_NOW.isoformat(),
+        "limit": 6,
+    }
+
+    response = client.post("/market/analysis", json=payload)
+
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    assert saved["data"]["candle_count"] == 6
+    assert saved["data"]["candles"][-1]["close"] == str(candles[-1].close)
+    assert saved["features"]["provider"] == "mock-provider"
+    assert saved["features"]["analysis_timestamp"] == MARKET_NOW.isoformat()
+    assert len(saved["features"]["snapshot_sha256"]) == 64
+    assert saved["features"]["assessment_method"] == "ohlc-descriptive-v1"
+    assert {item["agent"] for item in saved["agent_assessments"]} == {
+        "trend_ai", "trap_ai", "risk_ai"
+    }
+    retrieved = client.get(f"/market/simulations/{saved['request_id']}")
+    assert retrieved.status_code == 200
+    assert retrieved.json() == saved
+
+
+def test_market_analysis_does_not_assess_stale_historical_candles(
+    monkeypatch, isolated_history_store
+):
+    old_end = MARKET_NOW - timedelta(days=3)
+    candles = tuple(
+        market_candle(old_end - timedelta(minutes=5 * (6 - index)), index)
+        for index in range(6)
+    )
+    orchestrator, _ = configured_orchestrator(candles)
+    monkeypatch.setattr(
+        app.state,
+        "market_intelligence_orchestrator",
+        orchestrator,
+        raising=False,
+    )
+    response = client.post(
+        "/market/analysis",
+        json={
+            "symbol": MARKET_INSTRUMENT.symbol,
+            "timeframe": MARKET_TIMEFRAME.value,
+            "start": (old_end - timedelta(hours=1)).isoformat(),
+            "end": old_end.isoformat(),
+            "limit": 6,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    record = response.json()
+    assert record["data"]["retrieval_status"] == "stale"
+    assert record["feature_readiness"] == "unavailable"
+    assert record["decision"]["outlook"] == "unavailable"
+
+
+@pytest.mark.parametrize("overrides", [
+    {"symbol": "bad"},
+    {"timeframe": "2m"},
+    {"limit": 501},
+    {"start": "2026-12-02T07:00:00"},
+])
+def test_market_analysis_rejects_invalid_requests(overrides, isolated_history_store):
+    payload = {
+        "symbol": MARKET_INSTRUMENT.symbol,
+        "timeframe": MARKET_TIMEFRAME.value,
+        "start": (MARKET_NOW - timedelta(hours=1)).isoformat(),
+        "end": MARKET_NOW.isoformat(),
+        "limit": 6,
+    }
+    payload.update(overrides)
+    response = client.post("/market/analysis", json=payload)
+    assert response.status_code == 422
+
+
 def test_provider_failure_is_logged_and_reported(monkeypatch, caplog):
     orchestrator, _ = configured_orchestrator(
         [],
@@ -1585,3 +1849,24 @@ def test_provider_failure_is_logged_and_reported(monkeypatch, caplog):
         "Market data feature request failed" in record.message
         for record in caplog.records
     )
+
+
+def test_market_candles_does_not_expose_provider_value_error_or_log_message(
+    monkeypatch, caplog
+):
+    secret = "credential-bearing-provider-error"
+    orchestrator, _ = configured_orchestrator(
+        [], provider_error=ValueError(secret)
+    )
+    monkeypatch.setattr(
+        app.state,
+        "market_intelligence_orchestrator",
+        orchestrator,
+        raising=False,
+    )
+    with caplog.at_level("ERROR", logger="src.market_intelligence.api"):
+        response = client.get("/market/candles", params=market_feature_params())
+
+    assert response.status_code == 502
+    assert secret not in response.text
+    assert secret not in caplog.text

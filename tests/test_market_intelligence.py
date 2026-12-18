@@ -155,13 +155,13 @@ def test_get_features_preserves_metadata_and_historical_candle_values():
 
     assert result.symbol == INSTRUMENT.symbol
     assert result.timeframe is TIMEFRAME
-    assert result.quality.retrieval_status is RetrievalStatus.SUCCESS
+    assert result.quality.retrieval_status is RetrievalStatus.STALE
     assert result.quality.source == "mock-provider"
     assert result.quality.candle_count == len(candles)
     assert result.quality.data_statuses == (DataStatus.HISTORICAL,) * 15
     assert result.as_of == candles[-1].timestamp
     assert result.retrieved_at == NOW
-    assert result.rsi.status is FeatureStatus.AVAILABLE
+    assert result.rsi.status is FeatureStatus.STALE
     calculated_market_data = calculator_spy.market_data
     assert calculated_market_data.candles == candles
     assert tuple(
@@ -199,7 +199,7 @@ def test_get_features_preserves_metadata_and_historical_candle_values():
 
 def test_get_features_preserves_stale_and_empty_statuses():
     old_live_candle = candle(
-        NOW - timedelta(minutes=6),
+        NOW - timedelta(minutes=16),
         data_status=DataStatus.LIVE,
     )
     stale_orchestrator, _ = make_orchestrator([old_live_candle])

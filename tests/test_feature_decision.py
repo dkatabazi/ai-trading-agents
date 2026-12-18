@@ -1,6 +1,7 @@
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from time import sleep
 
 import pytest
 
@@ -50,7 +51,7 @@ def make_ready_features():
     return FeatureSet(
         symbol=INSTRUMENTS[0].symbol,
         timeframe=Timeframe.MINUTE_5,
-        as_of=now,
+        as_of=now - timedelta(minutes=5),
         retrieved_at=now,
         rsi=FeatureValue(
             value=Decimal("60"),
@@ -353,6 +354,53 @@ def test_risk_ai_rejection_overrides_two_other_yes_votes():
     assert all(len(voter.calls) == 1 for voter in voters)
 
 
+def test_trap_warning_veto_cannot_be_overridden_by_two_other_votes():
+    coordinator, voters = make_coordinator(
+        trend_result={"vote": 1},
+        trap_result={"vote": 1},
+        risk_result={"vote": 1},
+    )
+    inputs = replace(
+        make_inputs(),
+        trap_proposal={
+            "decision": {
+                "side": "BUY",
+                "trap_wick": True,
+                "critical_warning": True,
+            }
+        },
+    )
+
+    result = coordinator.decide(inputs)
+
+    assert result.approved is False
+    assert result.reason == "trap_critical_warning_veto"
+    assert len(result.voter_results) == 3
+    assert all(len(voter.calls) == 1 for voter in voters)
+
+
+def test_noncritical_trap_signal_does_not_become_hard_veto():
+    coordinator, _ = make_coordinator(
+        trend_result={"vote": 1},
+        trap_result={"vote": 0},
+        risk_result={"vote": 1},
+    )
+    inputs = replace(
+        make_inputs(),
+        trap_proposal={
+            "decision": {
+                "side": "BUY",
+                "trap_wick": True,
+                "critical_warning": False,
+            }
+        },
+    )
+
+    result = coordinator.decide(inputs)
+
+    assert result.approved is True
+
+
 def test_one_yes_vote_rejects_even_when_risk_ai_approves():
     coordinator, _ = make_coordinator(
         trend_result={"vote": 0},
@@ -364,3 +412,43 @@ def test_one_yes_vote_rejects_even_when_risk_ai_approves():
 
     assert result.approved is False
     assert result.reason == "insufficient_yes_votes:1/3"
+
+
+def test_agent_exception_isolated_and_fails_cycle_closed():
+    class FailedVoter(StubVoter):
+        def vote(self, proposal):
+            raise RuntimeError("private provider detail must not escape")
+
+    coordinator = FeatureDecisionCoordinator(
+        trend_ai=FailedVoter("trend_ai", None),
+        trap_ai=StubVoter("trap_ai", {"vote": 1}),
+        risk_ai=StubVoter("risk_ai", {"vote": 1}),
+    )
+
+    result = coordinator.decide(make_inputs())
+
+    assert not result.approved
+    assert result.reason == "agent_failure:trend_ai"
+    assert result.voter_results[0].result == {
+        "vote": None, "_error_code": "agent_failure"
+    }
+    assert "private provider detail" not in repr(result)
+
+
+def test_agent_timeout_is_bounded_and_fails_cycle_closed():
+    class SlowVoter(StubVoter):
+        def vote(self, proposal):
+            sleep(0.05)
+            return {"vote": 1}
+
+    coordinator = FeatureDecisionCoordinator(
+        trend_ai=SlowVoter("trend_ai", None),
+        trap_ai=StubVoter("trap_ai", {"vote": 1}),
+        risk_ai=StubVoter("risk_ai", {"vote": 1}),
+        voter_timeout_seconds=0.01,
+    )
+
+    result = coordinator.decide(make_inputs())
+
+    assert not result.approved
+    assert result.reason == "agent_timeout:trend_ai"

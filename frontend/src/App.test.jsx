@@ -91,6 +91,40 @@ function storedSimulationResponse() {
   };
 }
 
+function teamCycleResponse() {
+  return {
+    cycle_id: "0da74b9d-45a0-56ac-90a0-f37e59f22f4a",
+    cycle_status: "position_opened",
+    instrument: "EUR/USD",
+    timeframe: "4h",
+    data: {
+      source: "twelve_data",
+      retrieval_status: "success",
+      retrieved_at: "2026-12-17T10:00:01+00:00",
+      candle_timestamp: "2026-12-17T06:00:00+00:00",
+      candle_count: 20,
+      candle_statuses: Array(20).fill("historical"),
+      snapshot_sha256: "a".repeat(64),
+    },
+    team_decision: { action: "propose", rationale: "Team gates passed.", findings: [] },
+    agent_assessments: ["trend_ai", "trap_ai", "risk_ai"].map((agent) => ({
+      agent, status: "evaluated", vote: 1, confidence: "0.8",
+      evidence: ["vote=1", "evidence retained"], critical_warning: false,
+      assessment: { note: "Assessment retained" },
+    })),
+    risk_assessment: { approved: true, reason: "risk_ai_approved", minimum_reward_risk: "1.5" },
+    coordination: { approved: true, reason: "approved:3/3_votes;risk_ai_approved" },
+    paper_engine: {
+      status: "position_opened",
+      risk_assessment: { approved: true },
+      position: { side: "BUY", units: "1000", entry_price: "1.1", status: "open" },
+      managed_positions: [],
+      account: { currency: "USD", status: "active", equity: "10000", cash_balance: "9999", available_balance: "9000", realized_pnl: "0", unrealized_pnl: "0" },
+    },
+    simulation_only: true,
+  };
+}
+
 function mockFetch(
   featureHandler = () => Promise.resolve({
     ok: true,
@@ -157,11 +191,11 @@ describe("dashboard", () => {
     expect(await screen.findByText("API online")).toBeInTheDocument();
     expect(screen.getAllByText("EUR/USD").length).toBeGreaterThan(0);
     expect(screen.getAllByText("XAU/USD").length).toBeGreaterThan(0);
-    expect(await screen.findByText("RSI · 14 period")).toBeInTheDocument();
+    expect(await screen.findByText(/RSI.*14 period/)).toBeInTheDocument();
     expect(screen.getByText("55")).toBeInTheDocument();
     expect(screen.getByText("0.2")).toBeInTheDocument();
     expect(screen.getByText("synthetic")).toBeInTheDocument();
-    expect(screen.getByText(/Synthetic historical feed/)).toBeInTheDocument();
+    expect(screen.getByText(/Configured historical feed/)).toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole("button", { name: "System operations" }));
     expect(await screen.findByText("SQLite database")).toBeInTheDocument();
     expect(screen.getByText("Connected")).toBeInTheDocument();
@@ -192,6 +226,11 @@ describe("dashboard", () => {
         .filter((url) => url.startsWith("/market/features?"));
       expect(featureCalls.at(-1)).toContain("symbol=XAU%2FUSD");
       expect(featureCalls.at(-1)).toContain("timeframe=5m");
+      const candleCalls = fetchMock.mock.calls
+        .map(([url]) => url)
+        .filter((url) => url.startsWith("/market/candles?"));
+      expect(candleCalls.at(-1)).toContain("symbol=XAU%2FUSD");
+      expect(candleCalls.at(-1)).toContain("timeframe=5m");
     });
     expect(await screen.findByText("FEATURE READINESS")).toBeInTheDocument();
     expect(
@@ -223,7 +262,7 @@ describe("dashboard", () => {
 
     await userEvent.setup().click(screen.getByRole("button", { name: "Market intelligence" }));
     expect(await screen.findByText("Market data unavailable")).toBeInTheDocument();
-    expect(screen.getByText("market data provider timed out")).toBeInTheDocument();
+    expect(screen.getAllByText("market data provider timed out")).toHaveLength(2);
   });
 
   it("shows a backend connection error when health cannot be reached", async () => {
@@ -275,14 +314,14 @@ describe("dashboard", () => {
     expect(await screen.findByText("API degraded")).toBeInTheDocument();
     expect(screen.getByText("SQLite database is unavailable.")).toBeInTheDocument();
     expect(screen.getByRole("list", { name: "Recent provider failures" }))
-      .toHaveTextContent("TimeoutError · HTTP 504");
+      .toHaveTextContent(/TimeoutError.*HTTP 504/);
   });
 
   it("shows loading while the feature API request is pending", async () => {
     mockFetch(() => new Promise(() => {}));
     render(<App />);
 
-    expect(screen.getByText("Loading validated feature assessment…")).toBeInTheDocument();
+    expect(screen.getByText(/Loading validated feature assessment/)).toBeInTheDocument();
   });
 
   it("submits user-entered simulation prices and displays agent results", async () => {
@@ -307,6 +346,8 @@ describe("dashboard", () => {
     render(<App />);
     await user.click(screen.getByRole("button", { name: "Simulation lab" }));
     await screen.findByLabelText("Entry price");
+    expect(screen.getByText(/minimum reward \/ risk is fixed at 1\.5/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText("Minimum reward risk")).not.toBeInTheDocument();
 
     await user.type(screen.getByLabelText("Entry price"), "100");
     await user.type(screen.getByLabelText("Stop price"), "99");
@@ -331,7 +372,28 @@ describe("dashboard", () => {
     ).toBe(true);
   });
 
-  it("rejects malformed or non-synthetic analysis responses", async () => {
+  it("runs an autonomous provider-backed team cycle and displays paper account effects", async () => {
+    const fetchMock = mockFetch((input) => {
+      if (input === "/market/team/cycles") {
+        return Promise.resolve({ ok: true, json: async () => teamCycleResponse() });
+      }
+      return Promise.resolve({ ok: true, json: async () => featureResponse() });
+    });
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: "AI agent centre" }));
+    await user.click(screen.getByRole("button", { name: "Run provider-backed cycle" }));
+
+    expect(await screen.findByText("Team proposal approved for paper simulation")).toBeInTheDocument();
+    expect(screen.getByText(/Twelve Data.*success.*20 candles/)).toBeInTheDocument();
+    expect(screen.getByText(/BUY 1000 units/)).toBeInTheDocument();
+    expect(screen.getByText(/Equity 10000 USD/)).toBeInTheDocument();
+    const call = fetchMock.mock.calls.find(([url]) => url === "/market/team/cycles");
+    expect(JSON.parse(call[1].body)).toEqual({ symbol: "EUR/USD", timeframe: "4h" });
+  });
+
+  it("shows unknown analysis sources without guessing", async () => {
     mockFetch((input) => {
       if (input === "/market/simulations/analyze") {
         return Promise.resolve({
@@ -354,10 +416,35 @@ describe("dashboard", () => {
     await user.type(screen.getByLabelText("Target price"), "102");
     await user.click(screen.getByRole("button", { name: "Run simulation analysis" }));
 
-    expect(await screen.findByText("Analysis could not be completed")).toBeInTheDocument();
-    expect(
-      screen.getByText("The API returned unexpected simulation-analysis data."),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/Unknown source \(external\)/)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["twelve_data", "Twelve Data"],
+    [undefined, "Source unavailable"],
+  ])("labels an analysis source accurately when source is %s", async (source, label) => {
+    mockFetch((input) => {
+      if (input === "/market/simulations/analyze") {
+        return Promise.resolve({
+          ok: true,
+          json: async () => {
+            const response = simulationResponse();
+            if (source === undefined) delete response.data.source;
+            else response.data.source = source;
+            return response;
+          },
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => featureResponse() });
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Simulation lab" }));
+    await user.type(await screen.findByLabelText("Entry price"), "100");
+    await user.type(screen.getByLabelText("Stop price"), "99");
+    await user.type(screen.getByLabelText("Target price"), "102");
+    await user.click(screen.getByRole("button", { name: "Run simulation analysis" }));
+    expect(await screen.findByText(new RegExp(label.replace(/[()]/g, "\\$&")))).toBeInTheDocument();
   });
 
   it("loads paginated simulation history and retrieves a selected item", async () => {
@@ -397,7 +484,7 @@ describe("dashboard", () => {
     });
     await user.click(historyButton);
 
-    expect(await screen.findByText("EUR/USD · 4h")).toBeInTheDocument();
+    expect(await screen.findByText(/EUR\/USD.*4h/)).toBeInTheDocument();
     expect(screen.getByText("No trade was executed.")).toBeInTheDocument();
     expect(
       fetchMock.mock.calls.some(([url]) => url === "/market/simulations/test-request"),

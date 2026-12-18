@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import Decimal
 from enum import Enum
 from typing import Any
@@ -10,7 +11,11 @@ from src.market_intelligence.feature_calculator import (
     FeatureSet,
     FeatureStatus,
 )
-from src.market_intelligence.market_data_service import RetrievalStatus
+from src.market_intelligence.market_data_service import (
+    RetrievalStatus,
+    elapsed_market_time,
+    timeframe_duration,
+)
 
 
 class FeatureReadiness(str, Enum):
@@ -36,6 +41,8 @@ class AgentFeatureInputs:
 
 class FeatureAgentAdapter:
     """Map available features to existing voters without invoking them."""
+
+    CRITICAL_ADVERSE_WICK_RATIO = Decimal("0.75")
 
     def __init__(self, *, minimum_adverse_wick_ratio: Decimal) -> None:
         if (
@@ -97,6 +104,9 @@ class FeatureAgentAdapter:
             "decision": {
                 "side": side,
                 "trap_wick": trap_wick,
+                "critical_warning": (
+                    wick_ratio >= self.CRITICAL_ADVERSE_WICK_RATIO
+                ),
             }
         }
         risk_decision = {
@@ -119,6 +129,12 @@ class FeatureAgentAdapter:
             risk_proposal=risk_proposal,
         )
 
+    def readiness(self, features: FeatureSet, *, side: str = "BUY") -> FeatureReadiness:
+        """Expose the adapter's existing readiness gate for cycle producers."""
+        if side not in ("BUY", "SELL"):
+            return FeatureReadiness.UNDEFINED
+        return self._get_readiness(features, side)
+
     @staticmethod
     def _get_readiness(
         features: FeatureSet,
@@ -138,6 +154,17 @@ class FeatureAgentAdapter:
             return FeatureReadiness.EMPTY
         if retrieval_status is not RetrievalStatus.SUCCESS:
             return FeatureReadiness.UNDEFINED
+
+        if features.as_of is None:
+            return FeatureReadiness.UNDEFINED
+        interval = timeframe_duration(features.timeframe)
+        candle_completed_at = features.as_of + interval
+        if candle_completed_at > features.retrieved_at:
+            return FeatureReadiness.STALE
+        if elapsed_market_time(
+            candle_completed_at, features.retrieved_at
+        ) > interval + timedelta(minutes=5):
+            return FeatureReadiness.STALE
 
         feature_statuses = (features.rsi.status, features.wick.status)
         if FeatureStatus.STALE in feature_statuses:

@@ -35,7 +35,7 @@ def candle(**overrides):
     values = {
         "symbol": "EUR/USD",
         "timeframe": Timeframe.MINUTE_5,
-        "timestamp": NOW - timedelta(minutes=1),
+        "timestamp": NOW - timedelta(minutes=5),
         "open": Decimal("1.1"),
         "high": Decimal("1.2"),
         "low": Decimal("1.0"),
@@ -117,6 +117,79 @@ def test_service_marks_empty_response_without_inventing_candles():
     assert result.retrieved_at == NOW
 
 
+def test_service_excludes_a_still_forming_candle():
+    forming = candle(timestamp=NOW - timedelta(minutes=1))
+    provider = make_provider([forming])
+
+    result = make_service(provider).get_historical_candles(
+        "EUR/USD", Timeframe.MINUTE_5, START, END
+    )
+
+    assert result.candles == ()
+    assert result.status is RetrievalStatus.EMPTY
+
+
+def test_service_includes_candle_that_completes_exactly_at_retrieval_time():
+    completed = candle(timestamp=NOW - timedelta(minutes=5))
+    provider = make_provider([completed])
+
+    result = make_service(provider).get_historical_candles(
+        "EUR/USD", Timeframe.MINUTE_5, START, END
+    )
+
+    assert result.candles == (completed,)
+    assert result.status is RetrievalStatus.SUCCESS
+
+
+def test_service_excludes_hourly_bar_until_its_full_duration_has_elapsed():
+    forming = candle(
+        timeframe=Timeframe.HOUR_1,
+        timestamp=NOW - timedelta(minutes=30),
+    )
+    provider = make_provider([forming])
+
+    result = make_service(provider).get_historical_candles(
+        "EUR/USD", Timeframe.HOUR_1, START, END
+    )
+
+    assert result.candles == ()
+    assert result.status is RetrievalStatus.EMPTY
+
+
+@pytest.mark.parametrize(
+    ("retrieved_at", "expected_status"),
+    [
+        (datetime(2026, 12, 6, 22, 2, tzinfo=UTC), RetrievalStatus.SUCCESS),
+        (datetime(2026, 12, 6, 22, 11, tzinfo=UTC), RetrievalStatus.STALE),
+        (datetime(2026, 3, 8, 21, 2, tzinfo=UTC), RetrievalStatus.SUCCESS),
+    ],
+)
+def test_freshness_pauses_during_weekend_market_closure(
+    retrieved_at, expected_status
+):
+    if retrieved_at.month == 3:
+        # Friday 16:55 EST; Sunday reopen is 17:00 EDT after the DST change.
+        last_candle = candle(timestamp=datetime(2026, 3, 6, 21, 55, tzinfo=UTC))
+    else:
+        # Friday 16:55 New York; this completes at the Friday market close.
+        last_candle = candle(timestamp=datetime(2026, 12, 4, 21, 55, tzinfo=UTC))
+    provider = make_provider([last_candle])
+    service = MarketDataService(
+        provider,
+        stale_after=timedelta(minutes=5),
+        clock=lambda: retrieved_at,
+    )
+
+    result = service.get_historical_candles(
+        "EUR/USD",
+        Timeframe.MINUTE_5,
+        last_candle.timestamp,
+        retrieved_at,
+    )
+
+    assert result.status is expected_status
+
+
 def test_service_rejects_out_of_order_provider_candles():
     provider = make_provider([
         candle(timestamp=NOW - timedelta(minutes=5)),
@@ -150,8 +223,8 @@ def test_service_rejects_duplicate_provider_candle_timestamps():
 
 def test_service_rejects_missing_intervals_for_continuous_provider():
     provider = make_provider([
-        candle(timestamp=NOW - timedelta(minutes=10)),
-        candle(timestamp=NOW),
+        candle(timestamp=NOW - timedelta(minutes=15)),
+        candle(timestamp=NOW - timedelta(minutes=5)),
     ])
     provider.provides_continuous_data = True
 
@@ -166,8 +239,8 @@ def test_service_rejects_missing_intervals_for_continuous_provider():
 
 def test_service_allows_gaps_when_provider_does_not_claim_continuous_data():
     provider = make_provider([
-        candle(timestamp=NOW - timedelta(minutes=10)),
-        candle(timestamp=NOW),
+        candle(timestamp=NOW - timedelta(minutes=15)),
+        candle(timestamp=NOW - timedelta(minutes=5)),
     ])
 
     result = make_service(provider).get_historical_candles(
@@ -183,7 +256,7 @@ def test_service_allows_gaps_when_provider_does_not_claim_continuous_data():
 
 def test_service_marks_oldest_latest_data_stale():
     provider = make_provider([
-        candle(timestamp=NOW - timedelta(minutes=6))
+        candle(timestamp=NOW - timedelta(minutes=16))
     ])
 
     result = make_service(provider).get_historical_candles(
@@ -197,7 +270,7 @@ def test_service_marks_oldest_latest_data_stale():
 def test_service_marks_old_delayed_data_stale():
     provider = make_provider([
         candle(
-            timestamp=NOW - timedelta(minutes=6),
+            timestamp=NOW - timedelta(minutes=16),
             data_status=DataStatus.DELAYED,
         )
     ])
@@ -213,7 +286,7 @@ def test_service_marks_old_delayed_data_stale():
 def test_service_does_not_mark_recent_delayed_data_stale():
     provider = make_provider([
         candle(
-            timestamp=NOW - timedelta(minutes=1),
+            timestamp=NOW - timedelta(minutes=5),
             data_status=DataStatus.DELAYED,
         )
     ])
@@ -225,7 +298,7 @@ def test_service_does_not_mark_recent_delayed_data_stale():
     assert result.status == RetrievalStatus.SUCCESS
 
 
-def test_service_preserves_old_historical_candles_without_marking_stale():
+def test_service_preserves_old_historical_candles_but_marks_them_stale():
     historical_timestamp = NOW - timedelta(days=180)
     historical_candle = candle(
         timestamp=historical_timestamp,
@@ -244,7 +317,7 @@ def test_service_preserves_old_historical_candles_without_marking_stale():
     )
 
     assert result.candles == (historical_candle,)
-    assert result.status == RetrievalStatus.SUCCESS
+    assert result.status == RetrievalStatus.STALE
 
 
 def test_stale_live_candle_marks_mixed_historical_response_stale():
@@ -257,7 +330,7 @@ def test_stale_live_candle_marks_mixed_historical_response_stale():
         close=Decimal("1.16"),
         data_status=DataStatus.HISTORICAL,
     )
-    live_candle = candle(timestamp=NOW - timedelta(minutes=6))
+    live_candle = candle(timestamp=NOW - timedelta(minutes=16))
     provider = make_provider([historical_candle, live_candle])
     start = historical_timestamp - timedelta(hours=1)
 
@@ -291,7 +364,7 @@ def test_fresh_live_candle_keeps_mixed_historical_response_successful():
         close=Decimal("1.16"),
         data_status=DataStatus.HISTORICAL,
     )
-    live_candle = candle(timestamp=NOW - timedelta(minutes=1))
+    live_candle = candle(timestamp=NOW - timedelta(minutes=5))
     provider = make_provider([historical_candle, live_candle])
     start = historical_timestamp - timedelta(hours=1)
 
@@ -316,7 +389,7 @@ def test_fresh_live_candle_keeps_mixed_historical_response_successful():
 
 
 def test_live_candle_at_staleness_threshold_is_not_stale():
-    threshold_candle = candle(timestamp=NOW - timedelta(minutes=5))
+    threshold_candle = candle(timestamp=NOW - timedelta(minutes=15))
     provider = make_provider([threshold_candle])
 
     result = make_service(provider).get_historical_candles(
@@ -331,7 +404,7 @@ def test_live_candle_at_staleness_threshold_is_not_stale():
 
 
 def test_service_normalizes_candle_timestamps_to_utc():
-    local_timestamp = (NOW - timedelta(minutes=1)).astimezone(
+    local_timestamp = (NOW - timedelta(minutes=5)).astimezone(
         timezone(timedelta(hours=3))
     )
     provider = make_provider([candle(timestamp=local_timestamp)])
@@ -341,7 +414,7 @@ def test_service_normalizes_candle_timestamps_to_utc():
     )
 
     assert result.candles[0].timestamp.tzinfo is UTC
-    assert result.candles[0].timestamp == NOW - timedelta(minutes=1)
+    assert result.candles[0].timestamp == NOW - timedelta(minutes=5)
 
 
 def test_service_rejects_unknown_instrument_before_provider_call():

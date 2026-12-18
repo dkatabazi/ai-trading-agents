@@ -1,7 +1,7 @@
 """Provider-independent orchestration for read-only market data."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from collections.abc import Callable, Sequence
 
@@ -27,6 +27,51 @@ _TIMEFRAME_INTERVAL_SECONDS = {
     Timeframe.HOUR_4: 4 * 60 * 60,
     Timeframe.DAY_1: 24 * 60 * 60,
 }
+
+def _new_york_market_time_to_utc(day: date, hour: int) -> datetime:
+    """Convert 17:00 New York market boundary without a system tz database."""
+    first_sunday_march = 1 + (6 - date(day.year, 3, 1).weekday()) % 7
+    daylight_start = first_sunday_march + 7
+    first_sunday_november = 1 + (6 - date(day.year, 11, 1).weekday()) % 7
+    daylight = date(day.year, 3, daylight_start) <= day < date(
+        day.year, 11, first_sunday_november
+    )
+    offset = timezone(timedelta(hours=-4 if daylight else -5))
+    return datetime.combine(day, time(hour), tzinfo=offset).astimezone(timezone.utc)
+
+
+def timeframe_duration(timeframe: Timeframe) -> timedelta:
+    """Return the fixed duration used to identify completed candles."""
+    return timedelta(seconds=_TIMEFRAME_INTERVAL_SECONDS[Timeframe(timeframe)])
+
+
+def elapsed_market_time(start: datetime, end: datetime) -> timedelta:
+    """Measure elapsed FX/spot-metal trading time, excluding the weekend close.
+
+    The market is treated as closed from Friday 17:00 through Sunday 17:00
+    America/New_York time. Daily holiday calendars are not modeled.
+    """
+    start_utc = _utc_datetime(start, "start")
+    end_utc = _utc_datetime(end, "end")
+    if end_utc <= start_utc:
+        return timedelta(0)
+
+    elapsed = end_utc - start_utc
+    first_local_day = start_utc.date() - timedelta(days=2)
+    last_local_day = end_utc.date() + timedelta(days=1)
+    day = first_local_day
+    closed = timedelta(0)
+    while day <= last_local_day:
+        if day.weekday() == 4:
+            reopen_day = day + timedelta(days=2)
+            close_utc = _new_york_market_time_to_utc(day, 17)
+            reopen_utc = _new_york_market_time_to_utc(reopen_day, 17)
+            overlap_start = max(start_utc, close_utc)
+            overlap_end = min(end_utc, reopen_utc)
+            if overlap_end > overlap_start:
+                closed += overlap_end - overlap_start
+        day += timedelta(days=1)
+    return elapsed - closed
 
 
 class InvalidMarketDataError(ValueError):
@@ -68,9 +113,11 @@ def _utc_datetime(value: datetime, field: str) -> datetime:
 class MarketDataService:
     """Validate requests and normalize read-only provider results.
 
-    ``stale_after`` applies to the newest candle timestamp relative to the
-    retrieval time for live and delayed candles. Historical candles are not
-    classified as stale based on age; their prices and timestamps are preserved.
+    ``stale_after`` applies after the newest candle has completed; historical,
+    delayed, and live candles are all classified stale by age. Forming candles
+    are excluded. Freshness pauses over the standard Friday-to-Sunday New York
+    market closure. Weekday holidays and early closures are not modelled, so a
+    valid market holiday gap can be reported as stale.
     ``max_candles`` bounds both an explicit result limit and the timeframe slots
     in the requested interval before the provider is called. ``max_date_range``
     independently bounds the elapsed request interval.
@@ -251,21 +298,19 @@ class MarketDataService:
             require_continuity=self._provider_claims_continuous_data,
         )
 
+        interval = timeframe_duration(requested_timeframe)
+        candles = tuple(
+            candle
+            for candle in candles
+            if candle.timestamp + interval <= retrieved_at
+        )
+
         if not candles:
             status = RetrievalStatus.EMPTY
         else:
-            freshness_candles = tuple(
-                candle for candle in candles
-                if candle.data_status in (DataStatus.LIVE, DataStatus.DELAYED)
-            )
-            newest_freshness_timestamp = max(
-                (candle.timestamp for candle in freshness_candles),
-                default=None,
-            )
-            if (
-                newest_freshness_timestamp is not None
-                and retrieved_at - newest_freshness_timestamp > self._stale_after
-            ):
+            newest_candle_close = candles[-1].timestamp + interval
+            maximum_age = interval + self._stale_after
+            if elapsed_market_time(newest_candle_close, retrieved_at) > maximum_age:
                 status = RetrievalStatus.STALE
             else:
                 status = RetrievalStatus.SUCCESS

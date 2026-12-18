@@ -1,8 +1,10 @@
 """Strict, simulation-only decision coordination for feature-backed votes."""
 
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from decimal import Decimal
+from time import monotonic
 from typing import Any, Protocol
 
 from src.market_intelligence.agent_adapter import (
@@ -53,7 +55,15 @@ class FeatureDecisionCoordinator:
         trend_ai: ProposalVoter | None = None,
         trap_ai: ProposalVoter | None = None,
         risk_ai: ProposalVoter | None = None,
+        voter_timeout_seconds: float = 2.0,
     ) -> None:
+        if (
+            isinstance(voter_timeout_seconds, bool)
+            or not isinstance(voter_timeout_seconds, (int, float))
+            or not 0 < voter_timeout_seconds <= 30
+        ):
+            raise ValueError("voter_timeout_seconds must be between 0 and 30")
+        self._voter_timeout_seconds = float(voter_timeout_seconds)
         self._voters = (
             trend_ai if trend_ai is not None else TrendAI(),
             trap_ai if trap_ai is not None else TrapAI(),
@@ -78,13 +88,7 @@ class FeatureDecisionCoordinator:
         if not self._proposals_are_complete(proposals):
             return self._reject("missing_or_malformed_proposal")
 
-        voter_results = tuple(
-            VoterResult(
-                source=voter.name,
-                result=voter.vote(proposal),
-            )
-            for voter, proposal in zip(self._voters, proposals)
-        )
+        voter_results = self._evaluate_voters(proposals)
 
         sources = tuple(result.source for result in voter_results)
         if len(set(sources)) != len(sources):
@@ -95,6 +99,11 @@ class FeatureDecisionCoordinator:
         votes: dict[str, int] = {}
         for voter_result in voter_results:
             result = voter_result.result
+            if isinstance(result, Mapping) and result.get("_error_code"):
+                return self._reject(
+                    f"{result['_error_code']}:{voter_result.source}",
+                    voter_results,
+                )
             if not isinstance(result, Mapping):
                 return self._reject("unavailable_vote", voter_results)
             if "vote" not in result:
@@ -111,6 +120,17 @@ class FeatureDecisionCoordinator:
         if votes["risk_ai"] != 1:
             return self._reject("risk_ai_rejected", voter_results)
 
+        trap_decision = inputs.trap_proposal["decision"]
+        trap_result = next(
+            result.result for result in voter_results
+            if result.source == "trap_ai"
+        )
+        if trap_decision.get("critical_warning", False) or (
+            isinstance(trap_result, Mapping)
+            and trap_result.get("critical_warning") is True
+        ):
+            return self._reject("trap_critical_warning_veto", voter_results)
+
         yes_votes = sum(votes.values())
         if yes_votes < 2:
             return self._reject(
@@ -123,6 +143,33 @@ class FeatureDecisionCoordinator:
             reason=f"approved:{yes_votes}/3_votes;risk_ai_approved",
             voter_results=voter_results,
         )
+
+    def _evaluate_voters(
+        self,
+        proposals: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    ) -> tuple[VoterResult, ...]:
+        """Run bounded isolated votes; failures become explicit fail-closed results."""
+        executor = ThreadPoolExecutor(max_workers=len(self._voters))
+        futures = tuple(
+            executor.submit(voter.vote, proposal)
+            for voter, proposal in zip(self._voters, proposals)
+        )
+        deadline = monotonic() + self._voter_timeout_seconds
+        timed_out = False
+        results = []
+        for voter, future in zip(self._voters, futures):
+            try:
+                result = future.result(timeout=max(0, deadline - monotonic()))
+            except FutureTimeout:
+                timed_out = True
+                result = {"vote": None, "_error_code": "agent_timeout"}
+            except Exception:
+                result = {"vote": None, "_error_code": "agent_failure"}
+            results.append(VoterResult(source=voter.name, result=result))
+        # A timed-out call must not hold the API request open. Built-in agents
+        # are bounded computations; future third-party agents need process isolation.
+        executor.shutdown(wait=not timed_out, cancel_futures=True)
+        return tuple(results)
 
     @staticmethod
     def _proposals_are_complete(
@@ -147,6 +194,11 @@ class FeatureDecisionCoordinator:
         if not isinstance(trend_decision, dict):
             return False
         if not isinstance(trap_decision, dict):
+            return False
+        if (
+            "critical_warning" in trap_decision
+            and type(trap_decision["critical_warning"]) is not bool
+        ):
             return False
         if not isinstance(risk_decision, dict):
             return False

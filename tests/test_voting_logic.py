@@ -127,6 +127,26 @@ def test_risk_ai_calculates_reward_risk_ratio_for_sell():
 
 
 @pytest.mark.parametrize(
+    ("target", "caller_minimum", "expected_vote"),
+    [
+        (100.5, 0.01, 0),
+        (102, 100, 1),
+    ],
+)
+def test_risk_ai_uses_server_minimum_rr_not_caller_value(
+    target, caller_minimum, expected_vote
+):
+    result = RiskAI().vote(
+        proposal(
+            {"entry": 100, "sl": 99, "tp": target},
+            {"min_rr": caller_minimum},
+        )
+    )
+
+    assert result["vote"] == expected_vote
+
+
+@pytest.mark.parametrize(
     ("side", "entry", "sl", "tp"),
     [
         ("BUY", 100, 101, 102),

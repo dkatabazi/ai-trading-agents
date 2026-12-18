@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from app import app, market_intelligence_orchestrator
 from src.market_intelligence.agent_adapter import FeatureAgentAdapter
 from src.market_intelligence.feature_decision import FeatureDecisionCoordinator
+from src.market_intelligence.providers import Timeframe
 from src.market_intelligence.settings import ApplicationSettings
 
 
@@ -82,14 +83,33 @@ def test_simulation_analysis_requires_analyst_permission(security_client):
     reader_token = next(token for token, role in credentials.items() if role == "reader")
     analyst_token = next(token for token, role in credentials.items() if role == "analyst")
     now = datetime.now(timezone.utc)
+    start = now - timedelta(minutes=30)
+    completed = tuple(
+        candle
+        for candle in app.state.market_data_provider.get_historical_candles(
+            symbol="EUR/USD",
+            timeframe=Timeframe.MINUTE_1,
+            start=start,
+            end=now,
+            limit=20,
+        )
+        if candle.timestamp + timedelta(minutes=1) <= now
+    )
+    entry = completed[-1].close
+    tick = Decimal("0.0001")
     body = {
         "symbol": "EUR/USD",
         "timeframe": "1m",
-        "start": (now - timedelta(minutes=30)).isoformat(),
+        "start": start.isoformat(),
         "end": now.isoformat(),
         "limit": 20,
         "proposal": {
-            "decision": {"side": "BUY", "entry": "100", "sl": "99", "tp": "102"}
+            "decision": {
+                "side": "BUY",
+                "entry": str(entry),
+                "sl": str(entry - tick),
+                "tp": str(entry + tick * Decimal("1.5")),
+            }
         },
     }
 

@@ -30,6 +30,35 @@ _HISTORY_COLUMNS = (
     "explanation",
     "simulation_only",
 )
+_PAPER_ACCOUNT_COLUMNS = (
+    "account_id", "currency", "initial_balance", "cash_balance",
+    "available_balance", "equity", "realized_pnl", "unrealized_pnl",
+    "reserved_margin", "peak_equity", "current_drawdown",
+    "maximum_drawdown", "status", "created_at", "updated_at",
+)
+_PAPER_LEDGER_COLUMNS = (
+    "entry_id", "account_id", "idempotency_key", "kind", "amount",
+    "balance_after", "reference", "metadata_json", "created_at",
+)
+_TEAM_CYCLE_COLUMNS = (
+    "cycle_id", "team_id", "symbol", "timeframe", "candle_timestamp",
+    "status", "decision_json", "risk_json", "failure_code",
+    "created_at", "updated_at",
+)
+_PAPER_POSITION_COLUMNS = (
+    "position_id", "account_id", "cycle_id", "symbol", "timeframe",
+    "side", "status", "units", "entry_price", "stop_loss", "take_profit",
+    "open_commission", "total_commission", "spread_cost", "slippage_cost",
+    "realized_pnl", "unrealized_pnl", "max_adverse_excursion",
+    "max_favourable_excursion", "opened_at", "closed_at", "close_price",
+    "close_reason", "last_candle_timestamp",
+)
+_PAPER_ACCOUNT_SNAPSHOT_COLUMNS = (
+    "snapshot_id", "account_id", "currency", "cash_balance",
+    "available_balance", "equity", "realized_pnl", "unrealized_pnl",
+    "reserved_margin", "current_drawdown", "maximum_drawdown", "status",
+    "captured_at",
+)
 
 
 class SimulationHistoryError(RuntimeError):
@@ -73,9 +102,152 @@ def _migrate_to_version_2(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_to_version_3(connection: sqlite3.Connection) -> None:
+    """Add transactional paper account, cycle, position and audit tables."""
+    statements = (
+        """CREATE TABLE IF NOT EXISTS paper_accounts (
+            account_id TEXT PRIMARY KEY NOT NULL,
+            currency TEXT NOT NULL CHECK (currency = 'USD'),
+            initial_balance TEXT NOT NULL,
+            cash_balance TEXT NOT NULL,
+            available_balance TEXT NOT NULL,
+            equity TEXT NOT NULL,
+            realized_pnl TEXT NOT NULL,
+            unrealized_pnl TEXT NOT NULL,
+            reserved_margin TEXT NOT NULL,
+            peak_equity TEXT NOT NULL,
+            current_drawdown TEXT NOT NULL,
+            maximum_drawdown TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('active','frozen','busted')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS paper_ledger_entries (
+            entry_id TEXT PRIMARY KEY NOT NULL,
+            account_id TEXT NOT NULL REFERENCES paper_accounts(account_id),
+            idempotency_key TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL,
+            amount TEXT NOT NULL,
+            balance_after TEXT NOT NULL,
+            reference TEXT,
+            metadata_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )""",
+        """CREATE TRIGGER IF NOT EXISTS paper_ledger_no_update
+        BEFORE UPDATE ON paper_ledger_entries
+        BEGIN SELECT RAISE(ABORT, 'paper ledger is append-only'); END""",
+        """CREATE TRIGGER IF NOT EXISTS paper_ledger_no_delete
+        BEFORE DELETE ON paper_ledger_entries
+        BEGIN SELECT RAISE(ABORT, 'paper ledger is append-only'); END""",
+        """CREATE TABLE IF NOT EXISTS team_cycles (
+            cycle_id TEXT PRIMARY KEY NOT NULL,
+            team_id TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            timeframe TEXT NOT NULL,
+            candle_timestamp TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN (
+                'pending','analyzing','decided','risk_rejected','no_trade',
+                'risk_approved','position_opened','position_closed','failed'
+            )),
+            decision_json TEXT,
+            risk_json TEXT,
+            failure_code TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(team_id, symbol, timeframe, candle_timestamp)
+        )""",
+        """CREATE INDEX IF NOT EXISTS idx_team_cycles_recovery
+        ON team_cycles(status, updated_at)""",
+        """CREATE TABLE IF NOT EXISTS paper_positions (
+            position_id TEXT PRIMARY KEY NOT NULL,
+            account_id TEXT NOT NULL REFERENCES paper_accounts(account_id),
+            cycle_id TEXT NOT NULL UNIQUE REFERENCES team_cycles(cycle_id),
+            symbol TEXT NOT NULL,
+            timeframe TEXT NOT NULL,
+            side TEXT NOT NULL CHECK (side IN ('BUY','SELL')),
+            status TEXT NOT NULL CHECK (status IN ('open','closed','liquidated')),
+            units TEXT NOT NULL,
+            entry_price TEXT NOT NULL,
+            stop_loss TEXT NOT NULL,
+            take_profit TEXT NOT NULL,
+            open_commission TEXT NOT NULL,
+            total_commission TEXT NOT NULL,
+            spread_cost TEXT NOT NULL,
+            slippage_cost TEXT NOT NULL,
+            realized_pnl TEXT NOT NULL,
+            unrealized_pnl TEXT NOT NULL,
+            max_adverse_excursion TEXT NOT NULL,
+            max_favourable_excursion TEXT NOT NULL,
+            opened_at TEXT NOT NULL,
+            closed_at TEXT,
+            close_price TEXT,
+            close_reason TEXT,
+            last_candle_timestamp TEXT NOT NULL
+        )""",
+        """CREATE INDEX IF NOT EXISTS idx_paper_positions_account_status
+        ON paper_positions(account_id, status, opened_at)""",
+        """CREATE TABLE IF NOT EXISTS paper_cycle_events (
+            event_id TEXT PRIMARY KEY NOT NULL,
+            cycle_id TEXT NOT NULL REFERENCES team_cycles(cycle_id),
+            from_status TEXT,
+            to_status TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            details_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )""",
+        """CREATE TRIGGER IF NOT EXISTS paper_cycle_events_no_update
+        BEFORE UPDATE ON paper_cycle_events
+        BEGIN SELECT RAISE(ABORT, 'paper cycle events are append-only'); END""",
+        """CREATE TRIGGER IF NOT EXISTS paper_cycle_events_no_delete
+        BEFORE DELETE ON paper_cycle_events
+        BEGIN SELECT RAISE(ABORT, 'paper cycle events are append-only'); END""",
+        """CREATE TABLE IF NOT EXISTS paper_position_candle_events (
+            event_id TEXT PRIMARY KEY NOT NULL,
+            position_id TEXT NOT NULL REFERENCES paper_positions(position_id),
+            candle_timestamp TEXT NOT NULL,
+            action TEXT NOT NULL,
+            details_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(position_id, candle_timestamp)
+        )""",
+        """CREATE TRIGGER IF NOT EXISTS paper_candle_events_no_update
+        BEFORE UPDATE ON paper_position_candle_events
+        BEGIN SELECT RAISE(ABORT, 'paper candle events are append-only'); END""",
+        """CREATE TRIGGER IF NOT EXISTS paper_candle_events_no_delete
+        BEFORE DELETE ON paper_position_candle_events
+        BEGIN SELECT RAISE(ABORT, 'paper candle events are append-only'); END""",
+        """CREATE TABLE IF NOT EXISTS paper_account_snapshots (
+            snapshot_id TEXT PRIMARY KEY NOT NULL,
+            account_id TEXT NOT NULL REFERENCES paper_accounts(account_id),
+            currency TEXT NOT NULL,
+            cash_balance TEXT NOT NULL,
+            available_balance TEXT NOT NULL,
+            equity TEXT NOT NULL,
+            realized_pnl TEXT NOT NULL,
+            unrealized_pnl TEXT NOT NULL,
+            reserved_margin TEXT NOT NULL,
+            current_drawdown TEXT NOT NULL,
+            maximum_drawdown TEXT NOT NULL,
+            status TEXT NOT NULL,
+            captured_at TEXT NOT NULL
+        )""",
+        """CREATE TRIGGER IF NOT EXISTS paper_snapshots_no_update
+        BEFORE UPDATE ON paper_account_snapshots
+        BEGIN SELECT RAISE(ABORT, 'paper account snapshots are append-only'); END""",
+        """CREATE TRIGGER IF NOT EXISTS paper_snapshots_no_delete
+        BEFORE DELETE ON paper_account_snapshots
+        BEGIN SELECT RAISE(ABORT, 'paper account snapshots are append-only'); END""",
+        """CREATE INDEX IF NOT EXISTS idx_account_snapshots_account_time
+        ON paper_account_snapshots(account_id, captured_at)""",
+    )
+    for statement in statements:
+        connection.execute(statement)
+
+
 _MIGRATIONS = (
     (1, _migrate_to_version_1),
     (2, _migrate_to_version_2),
+    (3, _migrate_to_version_3),
 )
 _MIGRATION_VERSIONS = tuple(version for version, _ in _MIGRATIONS)
 if not _MIGRATIONS or _MIGRATION_VERSIONS != tuple(
@@ -107,12 +279,57 @@ def _validate_history_index(connection: sqlite3.Connection) -> None:
         raise sqlite3.DatabaseError("simulation history index is invalid")
 
 
+def _table_columns(connection: sqlite3.Connection, table: str) -> tuple[str, ...]:
+    return tuple(
+        row[1] for row in connection.execute(f"PRAGMA table_info({table})")
+    )
+
+
+def _validate_paper_schema(connection: sqlite3.Connection) -> None:
+    expected_tables = {
+        "paper_accounts": _PAPER_ACCOUNT_COLUMNS,
+        "paper_ledger_entries": _PAPER_LEDGER_COLUMNS,
+        "team_cycles": _TEAM_CYCLE_COLUMNS,
+        "paper_positions": _PAPER_POSITION_COLUMNS,
+        "paper_account_snapshots": _PAPER_ACCOUNT_SNAPSHOT_COLUMNS,
+    }
+    for table, expected_columns in expected_tables.items():
+        if _table_columns(connection, table) != expected_columns:
+            raise sqlite3.DatabaseError(f"{table} schema is invalid")
+    required_objects = {
+        ("trigger", "paper_ledger_no_update"),
+        ("trigger", "paper_ledger_no_delete"),
+        ("trigger", "paper_cycle_events_no_update"),
+        ("trigger", "paper_cycle_events_no_delete"),
+        ("trigger", "paper_candle_events_no_update"),
+        ("trigger", "paper_candle_events_no_delete"),
+        ("trigger", "paper_snapshots_no_update"),
+        ("trigger", "paper_snapshots_no_delete"),
+        ("index", "idx_team_cycles_recovery"),
+        ("index", "idx_paper_positions_account_status"),
+        ("index", "idx_account_snapshots_account_time"),
+        ("table", "paper_cycle_events"),
+        ("table", "paper_position_candle_events"),
+    }
+    objects = {
+        (row[0], row[1])
+        for row in connection.execute(
+            "SELECT type,name FROM sqlite_master "
+            "WHERE type IN ('trigger','index','table')"
+        )
+    }
+    if not required_objects <= objects:
+        raise sqlite3.DatabaseError("paper trading indexes or triggers are invalid")
+
+
 def _validate_current_schema(connection: sqlite3.Connection) -> None:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
     if version != _SCHEMA_VERSION:
         raise sqlite3.DatabaseError("SQLite schema version is not current")
     _validate_history_table(connection)
     _validate_history_index(connection)
+    if version >= 3:
+        _validate_paper_schema(connection)
 
 
 def _validate_database_snapshot(
@@ -131,6 +348,8 @@ def _validate_database_snapshot(
     _validate_history_table(connection)
     if version >= 2:
         _validate_history_index(connection)
+    if version >= 3:
+        _validate_paper_schema(connection)
     return version
 
 

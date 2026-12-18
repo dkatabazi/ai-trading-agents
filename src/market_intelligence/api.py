@@ -3,8 +3,9 @@
 import asyncio
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hmac
+import hashlib
 import json
 import logging
 import re
@@ -31,6 +32,7 @@ from src.market_intelligence.backup import (
 from src.market_intelligence.agents import (
     DecisionAI,
     RiskAI,
+    SERVER_MIN_RISK_REWARD,
     TrapAI,
     TrendAI,
     finite_decimal,
@@ -50,8 +52,10 @@ from src.market_intelligence.market_data_service import (
     MarketDataLimitError,
     RetrievalStatus,
     UnsupportedTimeframeError,
+    timeframe_duration,
 )
 from src.market_intelligence.messages import ual2_make
+from src.market_intelligence.intelligence import assess as assess_market
 from src.market_intelligence.orchestration import (
     MarketFeatureRequest,
     MarketIntelligenceOrchestrator,
@@ -60,6 +64,9 @@ from src.market_intelligence.persistence import (
     SQLiteSimulationHistory,
     SimulationHistoryError,
 )
+from src.market_intelligence.paper_account import PaperAccountStore
+from src.market_intelligence.paper_trading_engine import PaperTradingEngine
+from src.market_intelligence.team_cycle import TeamCycleProducer
 from src.market_intelligence.providers import Timeframe
 from src.market_intelligence.settings import ApplicationSettings
 
@@ -309,6 +316,22 @@ async def _lifespan(application: FastAPI):
             raise RuntimeError("simulation history store is not configured")
         store.set_busy_timeout(settings.sqlite_busy_timeout_seconds)
         store.check_ready()
+        paper_store = PaperAccountStore(settings.sqlite_path)
+        paper_store.create_account()
+        application.state.paper_account_store = paper_store
+        application.state.paper_trading_engine = PaperTradingEngine(paper_store)
+        application.state.recoverable_paper_cycles = paper_store.recoverable_cycles()
+        cycle_adapter = getattr(application.state, "feature_agent_adapter", None)
+        cycle_coordinator = getattr(application.state, "feature_decision_coordinator", None)
+        application.state.team_cycle_producer = (
+            TeamCycleProducer(
+                adapter=cycle_adapter,
+                coordinator=cycle_coordinator,
+                engine=application.state.paper_trading_engine,
+            )
+            if cycle_adapter is not None and cycle_coordinator is not None
+            else None
+        )
         application.state.settings = settings
         application.state.started_at_monotonic = time.monotonic()
         application.state.lifecycle_status = "ready"
@@ -402,6 +425,20 @@ class SimulationAnalysisRequest(BaseModel):
     proposal: dict[str, Any]
 
 
+class MarketAnalysisRequest(BaseModel):
+    symbol: str = Field(min_length=3, max_length=16, pattern=r"^[A-Za-z]{3}/[A-Za-z]{3}$")
+    timeframe: Timeframe
+    start: datetime
+    end: datetime
+    limit: int | None = Field(default=120, gt=0, le=500)
+
+
+class TeamCycleRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    symbol: str = Field(min_length=3, max_length=16, pattern=r"^[A-Za-z]{3}/[A-Za-z]{3}$")
+    timeframe: Timeframe
+
+
 def get_market_intelligence_orchestrator(
     request: Request,
 ) -> MarketIntelligenceOrchestrator | None:
@@ -432,6 +469,28 @@ def get_simulation_history_store(
 ) -> SQLiteSimulationHistory | None:
     """Return the host-configured SQLite simulation history store."""
     return getattr(request.app.state, "simulation_history_store", None)
+
+
+def get_paper_trading_engine(request: Request) -> PaperTradingEngine | None:
+    """Return the shared simulation-only cycle engine, when startup is ready."""
+    return getattr(request.app.state, "paper_trading_engine", None)
+
+
+def get_paper_account_store(request: Request) -> PaperAccountStore | None:
+    """Return the existing persistent paper-account store when configured."""
+    store = getattr(request.app.state, "paper_account_store", None)
+    if store is not None:
+        return store
+    engine = get_paper_trading_engine(request)
+    if engine is not None:
+        return engine.store
+    producer = get_team_cycle_producer(request)
+    return producer.engine.store if producer is not None else None
+
+
+def get_team_cycle_producer(request: Request) -> TeamCycleProducer | None:
+    """Return the configured server-side decision-cycle producer."""
+    return getattr(request.app.state, "team_cycle_producer", None)
 
 
 def _readiness(features: FeatureSet) -> FeatureReadiness:
@@ -643,7 +702,7 @@ def _get_market_features(
         ) from error
     except TimeoutError as error:
         _record_provider_failure(error, status_code=504)
-        logger.exception(
+        logger.error(
             "Market data provider timed out",
             extra={"event": "provider.failure", "status_code": 504},
         )
@@ -653,14 +712,14 @@ def _get_market_features(
         ) from error
     except InvalidMarketDataError as error:
         _record_provider_failure(error, status_code=502)
-        logger.exception("Market data provider returned invalid data")
+        logger.error("Market data provider returned invalid data")
         raise HTTPException(
             status_code=502,
             detail="market data provider returned invalid data",
         ) from error
     except Exception as error:
         _record_provider_failure(error, status_code=502)
-        logger.exception("Market data feature request failed")
+        logger.error("Market data feature request failed")
         raise HTTPException(
             status_code=502,
             detail="market data provider request failed",
@@ -719,24 +778,29 @@ def _get_market_candles(
     except MarketDataLimitError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
+        _record_provider_failure(error, status_code=502)
+        logger.error("Market data provider rejected the candle request")
+        raise HTTPException(
+            status_code=502,
+            detail="market data provider request failed",
+        ) from error
     except TimeoutError as error:
         _record_provider_failure(error, status_code=504)
-        logger.exception("Market data provider timed out")
+        logger.error("Market data provider timed out")
         raise HTTPException(
             status_code=504,
             detail="market data provider timed out",
         ) from error
     except InvalidMarketDataError as error:
         _record_provider_failure(error, status_code=502)
-        logger.exception("Market data provider returned invalid data")
+        logger.error("Market data provider returned invalid data")
         raise HTTPException(
             status_code=502,
             detail="market data provider returned invalid data",
         ) from error
     except Exception as error:
         _record_provider_failure(error, status_code=502)
-        logger.exception("Market data candle request failed")
+        logger.error("Market data candle request failed")
         raise HTTPException(
             status_code=502,
             detail="market data provider request failed",
@@ -777,8 +841,30 @@ def _analysis_proposal_error(proposal: dict[str, Any]) -> str | None:
     return None
 
 
+def _analysis_market_price_error(
+    proposal: dict[str, Any],
+    features: FeatureSet,
+) -> str | None:
+    """Enforce server-owned entry tolerance and ATR stop-distance limits."""
+    if _readiness(features) is not FeatureReadiness.READY:
+        return None
+    decision = proposal["decision"]
+    entry = finite_decimal(decision.get("entry"))
+    stop = finite_decimal(decision.get("sl"))
+    latest_close = features.latest_close
+    latest_range = features.wick.candle_range
+    atr_14 = features.atr_14
+    if any(value is None for value in (entry, stop, latest_close, latest_range, atr_14)):
+        return "market_price_risk_inputs_unavailable"
+    if abs(entry - latest_close) > latest_range:
+        return "entry_outside_latest_candle_tolerance"
+    if abs(entry - stop) > Decimal(2) * atr_14:
+        return "stop_distance_exceeds_two_atr"
+    return None
+
+
 def _trusted_simulation_source(features: FeatureSet) -> bool:
-    return features.quality.source == "synthetic"
+    return features.quality.source in {"synthetic", "twelve_data"}
 
 
 def _historical_candle_statuses(features: FeatureSet) -> bool:
@@ -1046,7 +1132,10 @@ def health():
 def operational_health(
     _: None = Depends(require_role("operator")),
 ):
-    """Return detailed operational status without changing simulation APIs."""
+    """Return detailed status; last_successful_simulation_at is the time of
+    the last simulation result successfully persisted, whether ready, approved,
+    rejected, or unavailable. It does not mean the last READY analysis.
+    """
     database_ready, database_error = _health_database_status()
     lifecycle_status = getattr(app.state, "lifecycle_status", "not_started")
     now = datetime.now(timezone.utc)
@@ -1122,6 +1211,335 @@ def market_candles(
         symbol=symbol,
         timeframe=timeframe,
     )
+
+
+def _paper_position_message(position):
+    if position is None:
+        return None
+    return {
+        "position_id": position.position_id,
+        "cycle_id": position.cycle_id,
+        "symbol": position.symbol,
+        "timeframe": position.timeframe,
+        "side": position.side,
+        "status": position.status,
+        "units": str(position.units),
+        "entry_price": str(position.entry_price),
+        "stop_loss": str(position.stop_loss),
+        "take_profit": str(position.take_profit),
+        "open_commission": str(position.open_commission),
+        "realized_pnl": str(position.realized_pnl),
+        "unrealized_pnl": str(position.unrealized_pnl),
+        "total_commission": str(position.total_commission),
+        "spread_cost": str(position.spread_cost),
+        "slippage_cost": str(position.slippage_cost),
+        "opened_at": position.opened_at.isoformat(),
+        "closed_at": position.closed_at.isoformat() if position.closed_at else None,
+        "close_price": str(position.close_price) if position.close_price is not None else None,
+        "close_reason": position.close_reason,
+    }
+
+
+def _validate_paper_history_range(start: datetime | None, end: datetime | None) -> None:
+    if start is not None and (start.tzinfo is None or start.utcoffset() is None):
+        raise HTTPException(status_code=422, detail="start must include a timezone")
+    if end is not None and (end.tzinfo is None or end.utcoffset() is None):
+        raise HTTPException(status_code=422, detail="end must include a timezone")
+    if start is not None and end is not None and end < start:
+        raise HTTPException(status_code=422, detail="end must be on or after start")
+
+
+@app.get("/market/team/cycles")
+def list_team_decision_cycles(
+    symbol: str | None = Query(default=None, min_length=7, max_length=7, pattern=r"^[A-Za-z]{3}/[A-Za-z]{3}$"),
+    timeframe: Timeframe | None = None,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    store: PaperAccountStore | None = Depends(get_paper_account_store),
+    _: None = Depends(require_role("reader")),
+):
+    """Read persisted team decisions and their lifecycle audit events."""
+    _validate_paper_history_range(start, end)
+    if store is None:
+        raise HTTPException(status_code=503, detail="paper decision history is unavailable")
+    try:
+        result = store.list_cycles(
+            limit=limit, offset=offset, symbol=symbol,
+            timeframe=timeframe.value if timeframe else None, start=start, end=end,
+        )
+        items = []
+        for cycle in result["items"]:
+            items.append({
+                "cycle_id": str(cycle.cycle_id), "team_id": cycle.team_id,
+                "instrument": cycle.symbol, "timeframe": cycle.timeframe,
+                "candle_timestamp": cycle.candle_timestamp.isoformat(),
+                "cycle_status": cycle.status.value,
+                "decision": cycle.decision, "risk_assessment": cycle.risk_assessment,
+                "failure_code": cycle.failure_code,
+                "created_at": cycle.created_at.isoformat(),
+                "updated_at": cycle.updated_at.isoformat(),
+                "events": list(store.cycle_events(cycle.cycle_id)),
+                "simulation_only": True,
+            })
+        return {"items": items, "total": result["total"], "limit": limit,
+                "offset": offset, "simulation_only": True}
+    except Exception as error:
+        logger.error("Paper decision history query failed", extra={"event": "paper_history.cycles_failed"})
+        raise HTTPException(status_code=503, detail="paper decision history is unavailable") from error
+
+
+@app.get("/market/paper/positions")
+def list_paper_positions(
+    symbol: str | None = Query(default=None, min_length=7, max_length=7, pattern=r"^[A-Za-z]{3}/[A-Za-z]{3}$"),
+    timeframe: Timeframe | None = None,
+    status: str | None = Query(default=None, pattern=r"^(open|closed|liquidated)$"),
+    start: datetime | None = None,
+    end: datetime | None = None,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    store: PaperAccountStore | None = Depends(get_paper_account_store),
+    _: None = Depends(require_role("reader")),
+):
+    """Read the shared account's durable simulated positions and candle events."""
+    _validate_paper_history_range(start, end)
+    if store is None:
+        raise HTTPException(status_code=503, detail="paper position history is unavailable")
+    try:
+        result = store.list_positions(
+            limit=limit, offset=offset, symbol=symbol,
+            timeframe=timeframe.value if timeframe else None,
+            status=status, start=start, end=end,
+        )
+        items = []
+        for position in result["items"]:
+            item = _paper_position_message(position)
+            item["events"] = list(store.position_events(position.position_id))
+            item["outcome"] = (
+                "open" if position.status == "open" else
+                "win" if position.realized_pnl > 0 else
+                "loss" if position.realized_pnl < 0 else "breakeven"
+            )
+            item["simulation_only"] = True
+            items.append(item)
+        return {"items": items, "total": result["total"], "limit": limit,
+                "offset": offset, "simulation_only": True}
+    except Exception as error:
+        logger.error("Paper position history query failed", extra={"event": "paper_history.positions_failed"})
+        raise HTTPException(status_code=503, detail="paper position history is unavailable") from error
+
+
+@app.get("/market/paper/account")
+def get_paper_account(
+    store: PaperAccountStore | None = Depends(get_paper_account_store),
+    _: None = Depends(require_role("reader")),
+):
+    """Read shared virtual-account balances and durable position counts."""
+    if store is None:
+        raise HTTPException(status_code=503, detail="paper account is unavailable")
+    try:
+        account = store.get_account()
+        open_positions = store.list_positions(limit=1, offset=0, status="open")
+        completed_positions = store.list_positions(limit=1, offset=0, status="closed")
+        liquidated_positions = store.list_positions(limit=1, offset=0, status="liquidated")
+        return {
+            "account": {
+                "account_id": account.account_id, "currency": account.currency,
+                "initial_balance": str(account.initial_balance),
+                "cash_balance": str(account.cash_balance),
+                "available_balance": str(account.available_balance),
+                "equity": str(account.equity), "realized_pnl": str(account.realized_pnl),
+                "unrealized_pnl": str(account.unrealized_pnl),
+                "reserved_margin": str(account.reserved_margin),
+                "status": account.status, "updated_at": account.updated_at.isoformat(),
+            },
+            "open_positions_count": open_positions["total"],
+            "completed_positions_count": completed_positions["total"] + liquidated_positions["total"],
+            "simulation_only": True,
+        }
+    except Exception as error:
+        logger.error("Paper account query failed", extra={"event": "paper_history.account_failed"})
+        raise HTTPException(status_code=503, detail="paper account is unavailable") from error
+
+
+@app.post("/market/team/cycles")
+def create_team_simulation_cycle(
+    request: TeamCycleRequest,
+    orchestrator: MarketIntelligenceOrchestrator | None = Depends(get_market_intelligence_orchestrator),
+    producer: TeamCycleProducer | None = Depends(get_team_cycle_producer),
+    _: None = Depends(require_role("operator")),
+):
+    """Create one provider-backed team decision and apply it to paper trading."""
+    if orchestrator is None or producer is None:
+        raise HTTPException(status_code=503, detail="team simulation is not configured")
+    now = datetime.now(timezone.utc)
+    interval = timeframe_duration(request.timeframe)
+    lookback = min(interval * 119, timedelta(days=30))
+    start = now - lookback
+    try:
+        market_data = _get_market_candles(
+            symbol=request.symbol, timeframe=request.timeframe,
+            start=start, end=now, limit=120, orchestrator=orchestrator,
+        )
+        features = orchestrator.calculate_features_from_data(
+            market_data, symbol=request.symbol, timeframe=request.timeframe,
+        )
+    except HTTPException:
+        raise
+    except (ValueError, InvalidMarketDataError) as error:
+        _record_provider_failure(error, status_code=502)
+        logger.error("Team simulation market snapshot could not be validated")
+        raise HTTPException(
+            status_code=502, detail="market data could not be validated for team simulation"
+        ) from error
+
+    try:
+        outcome = producer.run(
+            symbol=request.symbol.strip().upper(),
+            timeframe=request.timeframe.value,
+            market_data=market_data,
+            features=features,
+        )
+    except Exception as error:
+        # Never return raw SQLite, provider, or agent exception messages.
+        logger.error("Team simulation cycle failed", extra={"event": "team_cycle.failed"})
+        raise HTTPException(status_code=503, detail="team simulation cycle could not be completed") from error
+
+    if outcome.decision is None:
+        return {
+            "cycle_id": None,
+            "cycle_status": "unavailable",
+            "instrument": request.symbol.strip().upper(),
+            "timeframe": request.timeframe.value,
+            "data": {
+                "source": market_data.source,
+                "retrieval_status": market_data.status.value,
+                "retrieved_at": market_data.retrieved_at.isoformat(),
+                "candle_timestamp": None,
+                "candle_count": 0,
+                "candle_statuses": [],
+            },
+            "team_decision": {
+                "action": "no_trade",
+                "rationale": "no_completed_candles_available_for_cycle_identity",
+                "findings": [],
+            },
+            "agent_assessments": [],
+            "risk_assessment": {
+                "approved": False, "authority": "risk_ai",
+                "reason": "not_run:no_completed_candles",
+                "minimum_reward_risk": str(SERVER_MIN_RISK_REWARD),
+            },
+            "paper_engine": None,
+            "simulation_only": True,
+        }
+
+    risk_vote = next((item for item in outcome.assessments if item["agent"] == "risk_ai"), None)
+    coordinator_risk = {
+        "approved": risk_vote is not None and risk_vote.get("vote") == 1,
+        "authority": "risk_ai",
+        "reason": (
+            "risk_ai_approved" if risk_vote and risk_vote.get("vote") == 1
+            else (risk_vote.get("evidence", ["not_run"])[0] if risk_vote
+                  else "not_run:features_not_ready")
+        ),
+        "minimum_reward_risk": str(SERVER_MIN_RISK_REWARD),
+    }
+    execution = outcome.execution
+    account = producer.engine.store.get_account()
+    context = producer._market_context(market_data)
+    return {
+        "cycle_id": str(outcome.decision.cycle_id),
+        "cycle_status": execution.cycle.status.value if execution else "unavailable",
+        "instrument": outcome.decision.symbol,
+        "timeframe": outcome.decision.timeframe,
+        "data": {
+            **context,
+            "candle_statuses": [candle.data_status.value for candle in market_data.candles],
+        },
+        "team_decision": outcome.decision.model_dump(mode="json"),
+        "agent_assessments": list(outcome.assessments),
+        "coordination": {
+            "approved": outcome.coordination.approved if outcome.coordination else False,
+            "reason": outcome.coordination.reason if outcome.coordination else "not_evaluated",
+        },
+        "risk_assessment": coordinator_risk,
+        "paper_engine": {
+            "status": execution.cycle.status.value if execution else "unavailable",
+            "risk_assessment": execution.risk_assessment if execution else None,
+            "position": _paper_position_message(execution.position) if execution else None,
+            "managed_positions": [
+                _paper_position_message(position) for position in outcome.managed_positions
+            ],
+            "account": {
+                "currency": account.currency,
+                "cash_balance": str(account.cash_balance),
+                "available_balance": str(account.available_balance),
+                "equity": str(account.equity),
+                "realized_pnl": str(account.realized_pnl),
+                "unrealized_pnl": str(account.unrealized_pnl),
+                "reserved_margin": str(account.reserved_margin),
+                "status": account.status,
+            },
+        },
+        "simulation_only": True,
+    }
+
+
+@app.post("/market/analysis")
+def create_market_analysis(
+    request: MarketAnalysisRequest,
+    orchestrator: MarketIntelligenceOrchestrator | None = Depends(get_market_intelligence_orchestrator),
+    history_store: SQLiteSimulationHistory | None = Depends(get_simulation_history_store),
+    _: None = Depends(require_role("analyst")),
+):
+    """Calculate and persist a reproducible, read-only market analysis."""
+    if request.start.tzinfo is None or request.start.utcoffset() is None:
+        raise HTTPException(status_code=422, detail="start must include a timezone")
+    if request.end.tzinfo is None or request.end.utcoffset() is None:
+        raise HTTPException(status_code=422, detail="end must include a timezone")
+    if request.end < request.start:
+        raise HTTPException(status_code=422, detail="end must be on or after start")
+    if history_store is None:
+        raise HTTPException(status_code=503, detail="analysis history is not available")
+    market_data = _get_market_candles(symbol=request.symbol, timeframe=request.timeframe,
+        start=request.start, end=request.end, limit=request.limit, orchestrator=orchestrator)
+    assessable_candles = (
+        market_data.candles
+        if market_data.status is RetrievalStatus.SUCCESS
+        else ()
+    )
+    result = assess_market(assessable_candles)
+    identifier = str(uuid4())
+    candles = [{"timestamp": c.timestamp.isoformat(), "open": str(c.open), "high": str(c.high),
+        "low": str(c.low), "close": str(c.close), "volume": str(c.volume) if c.volume is not None else None,
+        "data_status": c.data_status.value} for c in market_data.candles]
+    snapshot_bytes = json.dumps(candles, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    features = {"provider": market_data.source, "retrieval_status": market_data.status.value,
+        "analysis_timestamp": market_data.retrieved_at.isoformat(), "candle_timestamps": [c["timestamp"] for c in candles],
+        "candle_count": len(candles), "candles": candles,
+        "snapshot_sha256": hashlib.sha256(snapshot_bytes).hexdigest(),
+        "assessment_method": "ohlc-descriptive-v1", "assessment": result}
+    agents = [{"agent": "trend_ai", "status": "evaluated" if result.get("trend", {}).get("direction") != "unavailable" else "not_evaluated",
+        "conclusion": result.get("trend", {}).get("direction"), "evidence": result.get("trend", {}).get("evidence")},
+        {"agent": "trap_ai", "status": "evaluated" if result.get("trap", {}).get("status") != "unavailable" else "not_evaluated",
+        "conclusion": result.get("trap", {}).get("status"), "evidence": result.get("trap", {}).get("evidence")},
+        {"agent": "risk_ai", "status": "evaluated" if result.get("risk", {}).get("level") != "unavailable" else "not_evaluated",
+        "conclusion": result.get("risk", {}).get("level"), "evidence": result.get("risk", {}).get("evidence")}]
+    record = {"request_id": identifier, "instrument": request.symbol, "timeframe": request.timeframe.value,
+        "data": {"source": market_data.source, "timestamp": candles[-1]["timestamp"] if candles else None,
+        "retrieved_at": market_data.retrieved_at.isoformat(), "retrieval_status": market_data.status.value,
+        "candle_count": len(candles), "candle_statuses": [c["data_status"] for c in candles], "candles": candles},
+        "feature_readiness": result.get("status", "unavailable"), "features": features,
+        "agent_assessments": agents, "decision": {"outlook": result.get("outlook", "unavailable"),
+        "confidence_percent": result.get("confidence_percent"), "simulation_only": True},
+        "explanation": "; ".join(result.get("evidence", [result.get("reason", "No assessment available.")])), "simulation_only": True}
+    try:
+        saved = history_store.save(record, requested_start=request.start, requested_end=request.end)
+    except (SimulationHistoryError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="analysis history is not available") from error
+    return saved
 
 
 @app.get("/market/features")
@@ -1203,6 +1621,11 @@ def analyze_simulation(
             )
         raise
     trusted_source = _trusted_simulation_source(features)
+    market_price_error = _analysis_market_price_error(
+        analysis_request.proposal, features
+    )
+    if market_price_error is not None:
+        raise HTTPException(status_code=422, detail=market_price_error)
     historical_statuses = _historical_candle_statuses(features)
     provider_reports_stale = (
         features.quality.retrieval_status is RetrievalStatus.STALE

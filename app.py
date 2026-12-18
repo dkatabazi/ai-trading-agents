@@ -19,21 +19,21 @@ from src.market_intelligence.synthetic_provider import SyntheticMarketDataProvid
 from src.market_intelligence.twelve_data_provider import TwelveDataProvider
 
 
-_SUPPORTED_SIMULATION_SYMBOLS = {"EUR/USD", "XAU/USD"}
-_catalogue = InstrumentCatalogue(
-    instrument
-    for instrument in INSTRUMENTS
-    if instrument.symbol in _SUPPORTED_SIMULATION_SYMBOLS
-)
-_provider_name = os.getenv("MARKET_DATA_PROVIDER", "synthetic").strip().lower()
+_catalogue = InstrumentCatalogue(INSTRUMENTS)
+_app_environment = os.getenv(
+    "APP_ENV",
+    os.getenv("MARKET_INTELLIGENCE_ENVIRONMENT", ""),
+).strip().lower()
+_default_provider = "synthetic" if _app_environment == "test" else "twelve_data"
+_provider_name = os.getenv("MARKET_DATA_PROVIDER", _default_provider).strip().lower()
 
-if _provider_name == "synthetic":
+if _provider_name == "synthetic" and _app_environment in {"development", "test"}:
     _provider = SyntheticMarketDataProvider()
 elif _provider_name == "twelve_data":
     _provider = TwelveDataProvider()
 else:
     raise ValueError(
-        "MARKET_DATA_PROVIDER must be 'synthetic' or 'twelve_data'"
+        "Twelve Data is the production provider. Synthetic data is allowed only with APP_ENV=development or test."
     )
 
 app.state.market_data_provider = _provider

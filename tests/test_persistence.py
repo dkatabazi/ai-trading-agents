@@ -72,11 +72,15 @@ def test_fresh_database_is_created_at_current_schema_version(tmp_path):
     store = SQLiteSimulationHistory(database_path)
 
     with sqlite3.connect(database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
         assert connection.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' "
             "AND name = 'simulation_history'"
         ).fetchone() == ("simulation_history",)
+        assert connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'team_cycles'"
+        ).fetchone() == ("team_cycles",)
     store.check_ready()
 
 
@@ -91,7 +95,7 @@ def test_legacy_unversioned_database_migrates_without_losing_history(tmp_path):
 
     assert upgraded_store.get(saved["request_id"]) == saved
     with sqlite3.connect(database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
 
 
 def test_migrations_are_repeatable(tmp_path):
@@ -107,7 +111,7 @@ def test_migrations_are_repeatable(tmp_path):
 
     assert reopened_store.get(saved["request_id"]) == saved
     with sqlite3.connect(database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
 
 
 def test_interrupted_migration_rolls_back_schema_and_version(
@@ -157,7 +161,7 @@ def test_interrupted_migration_rolls_back_schema_and_version(
     recovered_store = SQLiteSimulationHistory(database_path)
     assert recovered_store.get(saved["request_id"]) == saved
     with sqlite3.connect(database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
 
 
 def test_unknown_future_schema_version_is_rejected_without_mutation(tmp_path):
@@ -418,7 +422,7 @@ def test_restore_validates_and_migrates_backup_before_replacing_database(
     assert target_store.get(historical_record["request_id"]) == historical_record
     assert target_store.get(replaced_record["request_id"]) is None
     with sqlite3.connect(target_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
 
 
 @pytest.mark.parametrize(

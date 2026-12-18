@@ -62,14 +62,16 @@ class FeatureSet:
     rsi: FeatureValue
     wick: WickFeatures
     quality: DataQuality
+    latest_close: Decimal | None = None
+    atr_14: Decimal | None = None
 
 
 class FeatureCalculator:
     """Calculate features in a fixed 28-digit, half-even Decimal context.
 
     Retrieval status is authoritative: stale results expose no feature values,
-    while empty results report insufficient history. Historical candle values
-    and timestamps are never modified or used to recalculate freshness.
+    while empty results report insufficient history. The market-data service
+    determines freshness and removes incomplete candles before calculation.
     """
 
     RSI_PERIOD = 14
@@ -169,7 +171,33 @@ class FeatureCalculator:
                 candle_count=len(candles),
                 data_statuses=tuple(candle.data_status for candle in candles),
             ),
+            latest_close=candles[-1].close if candles else None,
+            atr_14=self._calculate_atr_14(candles),
         )
+
+    @staticmethod
+    def _calculate_atr_14(candles: tuple[MarketCandle, ...]) -> Decimal | None:
+        """Return the mean of the latest 14 true ranges, or None if unavailable."""
+        if len(candles) < 15:
+            return None
+        with localcontext(
+            Context(
+                prec=FeatureCalculator.DECIMAL_PRECISION,
+                rounding=ROUND_HALF_EVEN,
+            )
+        ):
+            true_ranges = []
+            for index in range(len(candles) - 14, len(candles)):
+                candle = candles[index]
+                previous_close = candles[index - 1].close
+                true_ranges.append(
+                    max(
+                        candle.high - candle.low,
+                        abs(candle.high - previous_close),
+                        abs(candle.low - previous_close),
+                    )
+                )
+            return sum(true_ranges, Decimal(0)) / Decimal(14)
 
     @staticmethod
     def _unavailable_wick(status: FeatureStatus) -> WickFeatures:

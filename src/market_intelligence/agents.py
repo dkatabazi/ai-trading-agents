@@ -12,6 +12,8 @@ from decimal import (
 from fractions import Fraction
 from typing import Any, Dict, List
 
+SERVER_MIN_RISK_REWARD = Decimal("1.5")
+
 
 def finite_number(value):
     """Accept finite numbers but reject booleans and invalid values."""
@@ -58,14 +60,14 @@ def validated_risk_inputs(
     entry = finite_decimal(decision["entry"])
     stop = finite_decimal(decision["sl"])
     target = finite_decimal(decision["tp"])
-    minimum_ratio = finite_decimal(constraints.get("min_rr", 1.5))
+    caller_minimum = finite_decimal(constraints.get("min_rr", 1.5))
     if (
         side not in ("BUY", "SELL")
         or entry is None
         or stop is None
         or target is None
-        or minimum_ratio is None
-        or minimum_ratio <= 0
+        or caller_minimum is None
+        or caller_minimum <= 0
     ):
         return None
 
@@ -77,7 +79,7 @@ def validated_risk_inputs(
     if not direction_is_valid:
         return None
 
-    return side, entry, stop, target, minimum_ratio
+    return side, entry, stop, target, SERVER_MIN_RISK_REWARD
 
 
 class TrendAI:

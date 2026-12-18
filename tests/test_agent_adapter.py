@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -38,7 +38,7 @@ def make_features(
     return FeatureSet(
         symbol=INSTRUMENT.symbol,
         timeframe=TIMEFRAME,
-        as_of=NOW,
+        as_of=NOW - timedelta(minutes=5),
         retrieved_at=NOW,
         rsi=FeatureValue(
             value=rsi_value,
@@ -170,6 +170,7 @@ def test_adapter_maps_ready_features_and_keeps_risk_inputs_separate():
         "decision": {
             "side": "BUY",
             "trap_wick": True,
+            "critical_warning": False,
         }
     }
     assert result.risk_proposal == {
@@ -183,6 +184,19 @@ def test_adapter_maps_ready_features_and_keeps_risk_inputs_separate():
     }
     assert proposal["decision"]["rsi"] == Decimal("5")
     assert proposal["decision"]["trap_wick"] is False
+
+
+def test_adapter_marks_arbitrary_old_historical_features_stale():
+    old_features = replace(
+        make_features(),
+        as_of=NOW - timedelta(days=3),
+    )
+
+    result = make_adapter().adapt(make_proposal(), old_features)
+
+    assert result.readiness is FeatureReadiness.STALE
+    assert result.trend_proposal is None
+    assert result.risk_proposal is None
 
 
 def test_adapter_passes_sell_side_to_risk_proposal():
@@ -217,6 +231,9 @@ def test_buy_uses_only_adverse_upper_wick(
 
     assert result.readiness is FeatureReadiness.READY
     assert result.trap_proposal["decision"]["trap_wick"] is expected_trap
+    assert result.trap_proposal["decision"]["critical_warning"] is (
+        upper_ratio >= Decimal("0.75")
+    )
 
 
 @pytest.mark.parametrize(
@@ -241,6 +258,9 @@ def test_sell_uses_only_adverse_lower_wick(
 
     assert result.readiness is FeatureReadiness.READY
     assert result.trap_proposal["decision"]["trap_wick"] is expected_trap
+    assert result.trap_proposal["decision"]["critical_warning"] is (
+        lower_ratio >= Decimal("0.75")
+    )
 
 
 @pytest.mark.parametrize(

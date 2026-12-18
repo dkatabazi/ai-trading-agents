@@ -73,6 +73,13 @@ class MarketIntelligenceOrchestrator:
 
     def get_features(self, request: MarketFeatureRequest) -> FeatureSet:
         """Return calculated features while preserving retrieval metadata."""
+        _, features = self.get_market_data_and_features(request)
+        return features
+
+    def get_market_data_and_features(
+        self, request: MarketFeatureRequest
+    ) -> tuple[MarketDataResult, FeatureSet]:
+        """Fetch once and return the exact validated candles used for features."""
         instrument = self._catalogue.get_by_symbol(request.symbol)
         if not instrument.enabled:
             raise ValueError(f"instrument is disabled: {instrument.symbol}")
@@ -84,8 +91,21 @@ class MarketIntelligenceOrchestrator:
             end=request.end,
             limit=request.limit,
         )
-        return self._feature_calculator.calculate(
+        features = self._feature_calculator.calculate(
             market_data,
             instrument=instrument,
             timeframe=request.timeframe,
+        )
+        return market_data, features
+
+    def calculate_features_from_data(
+        self, market_data: MarketDataResult, *, symbol: str,
+        timeframe: Timeframe | str,
+    ) -> FeatureSet:
+        """Calculate from an already retrieved snapshot without another fetch."""
+        instrument = self._catalogue.get_by_symbol(symbol)
+        if not instrument.enabled:
+            raise ValueError(f"instrument is disabled: {instrument.symbol}")
+        return self._feature_calculator.calculate(
+            market_data, instrument=instrument, timeframe=Timeframe(timeframe)
         )
